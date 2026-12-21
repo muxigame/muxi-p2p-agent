@@ -22,6 +22,7 @@ public sealed class TunnelClient : IMuxiTunnel
     private readonly CancellationTokenSource _lifetime = new();
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private readonly Task _heartbeat;
+    private volatile bool _lost;
 
     public IPEndPoint Endpoint { get; }
     public ulong Session { get; }
@@ -29,7 +30,7 @@ public sealed class TunnelClient : IMuxiTunnel
     /// <summary>心跳失败或控制连接断开时触发，调用方据此换线。</summary>
     public event Action<string>? Lost;
 
-    public bool IsAlive => !_lifetime.IsCancellationRequested && _control.Connected;
+    public bool IsAlive => !_lost && !_lifetime.IsCancellationRequested && _control.Connected;
 
     public string Describe => $"TCP 隧道 {Endpoint} 会话 {Session:x16}";
 
@@ -98,6 +99,7 @@ public sealed class TunnelClient : IMuxiTunnel
     /// </summary>
     public async Task<Stream> OpenStreamAsync(CancellationToken ct)
     {
+        if (!IsAlive) throw new IOException("TCP tunnel is no longer active");
         var data = new TcpClient(Endpoint.AddressFamily);
         try
         {
@@ -116,7 +118,10 @@ public sealed class TunnelClient : IMuxiTunnel
             var (frame, payload) = await TunnelProtocol.ReadFrameAsync(stream, deadline.Token)
                 .ConfigureAwait(false);
             if (frame == TunnelProtocol.Frame.Reject)
+            {
+                _lost = true;
                 throw new InvalidOperationException("数据连接被拒：" + Encoding.UTF8.GetString(payload));
+            }
             if (frame != TunnelProtocol.Frame.StreamReady)
                 throw new InvalidDataException($"数据连接应答异常：{frame}");
             // 流被 Dispose 时底下的 TcpClient 一并关掉，否则每开一条流漏一个
