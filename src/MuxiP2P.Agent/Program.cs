@@ -277,6 +277,8 @@ internal static class Program
             // 带宽测试走同一条流，只是开场多一个标记。做在这里是为了能和 P2P 做
             // 同机同时刻的对照：同一条线路上 UDP 跑 1 KB/s 而 TCP 正常，才能把锅
             // 定在"运营商掐 UDP"上，而不是笼统地说"这条线路不行"。
+            using var tcpCadence = TcpDataCadence.Open(client.Client, 1);
+            var prefixStart = tcpCadence?.Mark() ?? 0;
             var scratch = new byte[64];
             int? bulk;
             int headLength;
@@ -302,6 +304,8 @@ internal static class Program
                 return;
             }
 
+            // The ordinary forwarded prefix is the first bytes of this TCP-data origin.
+            tcpCadence?.Observe(0, headLength, prefixStart);
             using var game = new TcpClient();
             try
             {
@@ -317,13 +321,14 @@ internal static class Program
                 return;
             }
 
+            tcpCadence?.BindLocal(game.Client);
             game.NoDelay = true;
             // 探测开场读走的字节是玩家的握手包，先补给 Minecraft
             await game.GetStream().WriteAsync(scratch.AsMemory(0, headLength), ct)
                 .ConfigureAwait(false);
 
             // 带收尾的对拷，理由见 StreamBridge。
-            await StreamBridge.RunAsync(stream, game.GetStream(), StreamBridge.DefaultLinger, ct)
+            await StreamBridge.RunAsync(stream, game.GetStream(), StreamBridge.DefaultLinger, ct, tcpCadence)
                 .ConfigureAwait(false);
         }
     }

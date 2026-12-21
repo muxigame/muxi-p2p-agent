@@ -21,10 +21,11 @@ public static class StreamBridge
     /// <summary>一个方向结束后，另一方向最多再等多久。</summary>
     public static readonly TimeSpan DefaultLinger = TimeSpan.FromSeconds(3);
 
-    public static async Task RunAsync(Stream a, Stream b, TimeSpan linger, CancellationToken ct)
+    public static async Task RunAsync(Stream a, Stream b, TimeSpan linger, CancellationToken ct,
+                                      TcpDataCadence? tcpCadence = null)
     {
-        var aToB = CopyAsync(a, b, ct);
-        var bToA = CopyAsync(b, a, ct);
+        var aToB = tcpCadence is null ? CopyAsync(a, b, ct) : CopyObservedAsync(a, b, 0, tcpCadence, ct);
+        var bToA = tcpCadence is null ? CopyAsync(b, a, ct) : CopyObservedAsync(b, a, 1, tcpCadence, ct);
         var first = await Task.WhenAny(aToB, bToA).ConfigureAwait(false);
         // 读完了哪一头，就告诉被写的那一头"我这边不会再有数据了"。
         HalfClose(first == aToB ? b : a);
@@ -41,6 +42,29 @@ public static class StreamBridge
         catch (Exception error) when (error is IOException or SocketException
                                           or OperationCanceledException or ObjectDisposedException
                                           or InvalidOperationException
+                                          || IsQuicException(error)) { }
+    }
+
+    private static async Task CopyObservedAsync(Stream from, Stream to, int direction,
+                                                TcpDataCadence cadence, CancellationToken ct)
+    {
+        var buffer = new byte[64 * 1024];
+        try
+        {
+            while (true)
+            {
+                var start = cadence.Mark();
+                var n = await from.ReadAsync(buffer, ct).ConfigureAwait(false);
+                if (n <= 0) break;
+                if (direction == 0) cadence.Observe(0, n, start);
+                start = cadence.Mark();
+                await to.WriteAsync(buffer.AsMemory(0, n), ct).ConfigureAwait(false);
+                if (direction == 1) cadence.Observe(1, n, start);
+            }
+            await to.FlushAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is IOException or OperationCanceledException or SocketException
+                                          or ObjectDisposedException or InvalidOperationException
                                           || IsQuicException(error)) { }
     }
 

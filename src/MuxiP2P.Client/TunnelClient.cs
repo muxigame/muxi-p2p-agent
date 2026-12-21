@@ -120,7 +120,7 @@ public sealed class TunnelClient : IMuxiTunnel
             if (frame != TunnelProtocol.Frame.StreamReady)
                 throw new InvalidDataException($"数据连接应答异常：{frame}");
             // 流被 Dispose 时底下的 TcpClient 一并关掉，否则每开一条流漏一个
-            return new OwnedStream(stream, data);
+            return new OwnedStream(stream, data, TcpDataCadence.Open(data.Client, 0));
         }
         catch
         {

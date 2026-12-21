@@ -226,6 +226,7 @@ internal static class Connect
         }
         await using (remote.ConfigureAwait(false))
         {
+            if (remote is OwnedStream owned) owned.BindTcpCadence(client.Client);
             var local = client.GetStream();
             using var both = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var up = CopyAsync(local, remote, both.Token);
