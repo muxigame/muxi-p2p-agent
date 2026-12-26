@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -75,7 +77,19 @@ internal static class Connect
         var listener = new TcpListener(endpoint);
         listener.Start(64);
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        Emit("ready", ("port", port), ("route", tunnel.Describe));
+
+        UdpClient? udpBridge = null;
+        if (tunnel is IDatagramTunnel dg && dg.SupportsDatagrams)
+        {
+            udpBridge = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            var udpPort = ((IPEndPoint)udpBridge.Client.LocalEndPoint!).Port;
+            _ = RunUdpBridgeAsync(udpBridge, dg, lifetime.Token);
+            Emit("ready", ("port", port), ("udp_port", udpPort), ("route", tunnel.Describe));
+        }
+        else
+        {
+            Emit("ready", ("port", port), ("route", tunnel.Describe));
+        }
 
         var watch = Task.Run(async () =>
         {
@@ -96,6 +110,7 @@ internal static class Connect
         }
         catch (OperationCanceledException) { }
         listener.Stop();
+        udpBridge?.Dispose();
         var lost = !tunnel.IsAlive && !lifetime.IsCancellationRequested;
         P2PTunnel.DisposeInBackground(tunnel);
         if (lost)
@@ -104,6 +119,200 @@ internal static class Connect
             return 4;
         }
         return 0;
+    }
+
+    /// <summary>
+    /// Single-process multiplexed connector daemon (<c>muxi-p2p-agent connect-daemon</c>).
+    ///
+    /// Manages all target P2P tunnels inside one .NET process (~35 MB total instead of ~40 MB per
+    /// target device). Speaks NDJSON commands on stdin (<c>open</c>, <c>close</c>, <c>stats</c>)
+    /// and NDJSON events on stdout (<c>daemon-ready</c>, <c>progress</c>, <c>ready</c>,
+    /// <c>error</c>, <c>lost</c>, <c>stats</c>). Exits cleanly when stdin closes.
+    /// </summary>
+    public static async Task<int> RunDaemonAsync(string[] args)
+    {
+        var logFile = Environment.GetEnvironmentVariable("MUXI_LOG_FILE");
+        if (!string.IsNullOrWhiteSpace(logFile))
+        {
+            Log.InitFile(logFile);
+            Log.Info("connect-daemon started");
+        }
+        Egress.Log = message =>
+        {
+            Log.Info(message);
+            Emit("progress", ("text", message));
+        };
+
+        using var lifetime = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; lifetime.Cancel(); };
+
+        var links = new ConcurrentDictionary<string, ManagedLink>(StringComparer.Ordinal);
+        Emit("daemon-ready", ("pid", Environment.ProcessId));
+
+        try
+        {
+            while (!lifetime.IsCancellationRequested)
+            {
+                var line = await Console.In.ReadLineAsync(lifetime.Token).ConfigureAwait(false);
+                if (line is null) break;
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                HandleDaemonCommand(line, links, lifetime.Token);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (IOException) { }
+
+        lifetime.Cancel();
+        foreach (var kv in links)
+            kv.Value.Dispose();
+        links.Clear();
+        return 0;
+    }
+
+    private sealed class ManagedLink(IMuxiTunnel tunnel, TcpListener listener, UdpClient? udp, CancellationTokenSource cts) : IDisposable
+    {
+        public IMuxiTunnel Tunnel { get; } = tunnel;
+        public CancellationTokenSource Cts { get; } = cts;
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            try { Cts.Cancel(); } catch { }
+            try { listener.Stop(); } catch { }
+            try { udp?.Dispose(); } catch { }
+            P2PTunnel.DisposeInBackground(Tunnel);
+            try { Cts.Dispose(); } catch { }
+        }
+    }
+
+    private static void HandleDaemonCommand(
+        string line, ConcurrentDictionary<string, ManagedLink> links, CancellationToken daemonCt)
+    {
+        string? cmd = null, id = null, target = null, controlPlane = null, reflector = null;
+        var noPunch = false;
+        var headers = new List<KeyValuePair<string, string>>();
+        try
+        {
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            cmd = root.TryGetProperty("cmd", out var c) ? c.GetString() : null;
+            id = root.TryGetProperty("id", out var i) ? i.GetString() : null;
+            target = root.TryGetProperty("target", out var t) ? t.GetString() : null;
+            controlPlane = root.TryGetProperty("control_plane", out var cp) ? cp.GetString() : null;
+            reflector = root.TryGetProperty("reflector", out var rf) ? rf.GetString() : "";
+            noPunch = root.TryGetProperty("no_punch", out var np) && np.ValueKind == JsonValueKind.True;
+            if (root.TryGetProperty("headers", out var hdrs) && hdrs.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in hdrs.EnumerateObject())
+                {
+                    var val = prop.Value.GetString();
+                    if (!string.IsNullOrEmpty(prop.Name) && val is not null)
+                        headers.Add(new(prop.Name, val));
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            return;
+        }
+
+        if (cmd == "close" && !string.IsNullOrWhiteSpace(target))
+        {
+            if (links.TryRemove(target, out var existing))
+                existing.Dispose();
+            return;
+        }
+        if (cmd == "stats")
+        {
+            var rssMb = Process.GetCurrentProcess().WorkingSet64 / (1024 * 1024);
+            Emit("stats", ("active", links.Count), ("rss_mb", rssMb));
+            return;
+        }
+        if (cmd != "open") return;
+        if (string.IsNullOrWhiteSpace(target) || string.IsNullOrWhiteSpace(controlPlane))
+        {
+            Emit("error", ("id", id), ("target", target), ("error", "open needs target and control_plane"));
+            return;
+        }
+        if (headers.Count > 0)
+            ControlPlaneClient.SetHeaders(headers);
+
+        _ = OpenManagedAsync(id ?? "", target, controlPlane, reflector ?? "", noPunch, links, daemonCt);
+    }
+
+    private static async Task OpenManagedAsync(
+        string id, string target, string controlPlane, string reflector, bool noPunch,
+        ConcurrentDictionary<string, ManagedLink> links, CancellationToken daemonCt)
+    {
+        IMuxiTunnel? tunnel;
+        try
+        {
+            tunnel = await EstablishAsync(controlPlane, target, reflector, noPunch, daemonCt, targetTag: target)
+                .ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            Emit("error", ("id", id), ("target", target), ("error", error.Message));
+            return;
+        }
+        if (tunnel is null)
+        {
+            Emit("error", ("id", id), ("target", target), ("error", "no route to the device"));
+            return;
+        }
+
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start(64);
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var linkCts = CancellationTokenSource.CreateLinkedTokenSource(daemonCt);
+
+        UdpClient? udpBridge = null;
+        int? udpPort = null;
+        if (tunnel is IDatagramTunnel dg && dg.SupportsDatagrams)
+        {
+            udpBridge = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            udpPort = ((IPEndPoint)udpBridge.Client.LocalEndPoint!).Port;
+            _ = RunUdpBridgeAsync(udpBridge, dg, linkCts.Token);
+        }
+
+        var managed = new ManagedLink(tunnel, listener, udpBridge, linkCts);
+        if (links.TryGetValue(target, out var previous))
+            previous.Dispose();
+        links[target] = managed;
+
+        if (udpPort is { } up)
+            Emit("ready", ("id", id), ("target", target), ("port", port), ("udp_port", up), ("route", tunnel.Describe));
+        else
+            Emit("ready", ("id", id), ("target", target), ("port", port), ("route", tunnel.Describe));
+
+        var watch = Task.Run(async () =>
+        {
+            while (!linkCts.IsCancellationRequested && tunnel.IsAlive)
+                await Task.Delay(500, linkCts.Token).ConfigureAwait(false);
+        });
+        try
+        {
+            while (!linkCts.IsCancellationRequested)
+            {
+                var accept = listener.AcceptTcpClientAsync(linkCts.Token).AsTask();
+                var done = await Task.WhenAny(accept, watch).ConfigureAwait(false);
+                if (done == watch) break;
+                var client = await accept.ConfigureAwait(false);
+                client.NoDelay = true;
+                _ = PipeAsync(client, tunnel, linkCts.Token);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
+        catch (SocketException) { }
+
+        var lost = !tunnel.IsAlive && !linkCts.IsCancellationRequested && !daemonCt.IsCancellationRequested;
+        if (links.TryGetValue(target, out var current) && ReferenceEquals(current, managed))
+            links.TryRemove(target, out _);
+        managed.Dispose();
+        if (lost)
+            Emit("lost", ("target", target));
     }
 
     private static IEnumerable<KeyValuePair<string, string>> Headers(string[] args)
@@ -126,8 +335,14 @@ internal static class Connect
     }
 
     private static async Task<IMuxiTunnel?> EstablishAsync(
-        string controlPlane, string serverId, string reflector, bool directOnly, CancellationToken ct)
+        string controlPlane, string serverId, string reflector, bool directOnly, CancellationToken ct,
+        string? targetTag = null)
     {
+        void Progress(string text)
+        {
+            if (targetTag is not null) Emit("progress", ("target", targetTag), ("text", text));
+            else Emit("progress", ("text", text));
+        }
         // 一次网络抖动（某条 IPv6 路径丢包、控制面前的 CDN 偶发失败）不该让整次连接失败：再取一次
         var token = await ControlPlaneClient.FetchClientTokenAsync(controlPlane, serverId, TimeSpan.FromSeconds(15), ct)
                         .ConfigureAwait(false)
@@ -164,7 +379,7 @@ internal static class Connect
 
         // 2. Hole punching through the reflectors and the control plane's rendezvous.
         if (string.IsNullOrWhiteSpace(reflector)) throw new InvalidOperationException("no direct route and no --reflector to punch with");
-        var progress = new Progress<string>(text => Emit("progress", ("text", text)));
+        var progress = new Progress<string>(Progress);
         return await P2PTunnel.EstablishAsync(controlPlane, serverId, token, reflector, progress, ct).ConfigureAwait(false);
     }
 
@@ -253,6 +468,32 @@ internal static class Connect
                                           or SocketException or InvalidOperationException)
         {
         }
+    }
+
+    private static async Task RunUdpBridgeAsync(UdpClient udp, IDatagramTunnel tunnel, CancellationToken ct)
+    {
+        IPEndPoint? localPeer = null;
+        var recvTask = tunnel.RunDatagramReceiveLoopAsync(async payload =>
+        {
+            var dest = Volatile.Read(ref localPeer);
+            if (dest is null) return;
+            try { await udp.SendAsync(payload, dest, ct).ConfigureAwait(false); }
+            catch (Exception error) when (error is SocketException or ObjectDisposedException or OperationCanceledException) { }
+        }, ct);
+
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                var packet = await udp.ReceiveAsync(ct).ConfigureAwait(false);
+                Volatile.Write(ref localPeer, packet.RemoteEndPoint);
+                await tunnel.SendDatagramAsync(packet.Buffer, ct).ConfigureAwait(false);
+            }
+        }
+        catch (Exception error) when (error is SocketException or ObjectDisposedException or OperationCanceledException)
+        {
+        }
+        try { await recvTask.ConfigureAwait(false); } catch { }
     }
 
     private static readonly object EmitLock = new();

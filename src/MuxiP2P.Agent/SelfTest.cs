@@ -41,6 +41,15 @@ internal static class SelfTest
                 var buffer = new byte[64];
                 var read = await stream.ReadAsync(buffer, timeout.Token).ConfigureAwait(false);
                 await stream.WriteAsync(buffer.AsMemory(0, read), completeWrites: true, timeout.Token).ConfigureAwait(false);
+                // Also verify unidirectional non-HoL datagram roundtrip (Step 3 media channel).
+                await using var dgIn = await inbound.AcceptInboundStreamAsync(timeout.Token).ConfigureAwait(false);
+                var dgPayload = await DatagramWire.ReadAsync(dgIn, timeout.Token).ConfigureAwait(false);
+                if (dgPayload is not null)
+                {
+                    await using var dgOut = await inbound.OpenOutboundStreamAsync(QuicStreamType.Unidirectional, timeout.Token).ConfigureAwait(false);
+                    await DatagramWire.WriteAsync(dgOut, dgPayload, timeout.Token).ConfigureAwait(false);
+                    dgOut.CompleteWrites();
+                }
                 // Wait for the client to finish reading before this side tears down.
                 try { await stream.ReadAsync(buffer, timeout.Token).ConfigureAwait(false); } catch { }
             });
@@ -59,14 +68,24 @@ internal static class SelfTest
                 if (n == 0) break;
                 got += n;
             }
+            step = "datagram";
+            var dgPing = Encoding.ASCII.GetBytes("muxi-dg-ok");
+            await using (var dgOut = await connection.OpenOutboundStreamAsync(QuicStreamType.Unidirectional, timeout.Token).ConfigureAwait(false))
+            {
+                await DatagramWire.WriteAsync(dgOut, dgPing, timeout.Token).ConfigureAwait(false);
+                dgOut.CompleteWrites();
+            }
+            await using var dgReply = await connection.AcceptInboundStreamAsync(timeout.Token).ConfigureAwait(false);
+            var dgEcho = await DatagramWire.ReadAsync(dgReply, timeout.Token).ConfigureAwait(false);
             outbound.CompleteWrites();
-            var ok = got == ping.Length && echo.AsSpan(0, got).SequenceEqual(ping);
+            var ok = got == ping.Length && echo.AsSpan(0, got).SequenceEqual(ping)
+                     && dgEcho is not null && dgEcho.AsSpan().SequenceEqual(dgPing);
             await serve.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
             return Report(ok, step, ok ? support : $"echo mismatch ({got} bytes)", clock);
         }
         catch (Exception error)
         {
-            return Report(false, step, $"{error.GetType().Name}: {error.Message}", clock);
+            return Report(false, step, $"{error.GetType().Name}: {error.Message} [{QuicTunnel.DescribeSupport()}]", clock);
         }
     }
 

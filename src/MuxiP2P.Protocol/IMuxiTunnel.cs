@@ -23,6 +23,44 @@ public interface IMuxiTunnel : IAsyncDisposable
 }
 
 /// <summary>
+/// Optional non-head-of-line-blocking datagram channel over an existing tunnel
+/// (implemented with independent QUIC unidirectional streams).
+/// </summary>
+public interface IDatagramTunnel
+{
+    bool SupportsDatagrams { get; }
+    Task SendDatagramAsync(ReadOnlyMemory<byte> payload, CancellationToken ct);
+    Task RunDatagramReceiveLoopAsync(Func<ReadOnlyMemory<byte>, ValueTask> onDatagram, CancellationToken ct);
+}
+
+/// <summary>Framing helper for [2-byte big-endian length][payload] over unidirectional QUIC streams.</summary>
+public static class DatagramWire
+{
+    public const int MaxDatagramBytes = 4096;
+
+    public static async Task WriteAsync(Stream stream, ReadOnlyMemory<byte> payload, CancellationToken ct)
+    {
+        if (payload.Length == 0 || payload.Length > MaxDatagramBytes) return;
+        var frame = new byte[2 + payload.Length];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(frame, (ushort)payload.Length);
+        payload.CopyTo(frame.AsMemory(2));
+        await stream.WriteAsync(frame, ct).ConfigureAwait(false);
+    }
+
+    public static async Task<byte[]?> ReadAsync(Stream stream, CancellationToken ct)
+    {
+        var header = new byte[2];
+        var got = await stream.ReadAtLeastAsync(header, 2, throwOnEndOfStream: false, ct).ConfigureAwait(false);
+        if (got < 2) return null;
+        var len = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(header);
+        if (len == 0 || len > MaxDatagramBytes) return null;
+        var payload = new byte[len];
+        got = await stream.ReadAtLeastAsync(payload, len, throwOnEndOfStream: false, ct).ConfigureAwait(false);
+        return got == len ? payload : null;
+    }
+}
+
+/// <summary>
 /// 把一条流和它底下的资源绑在一起：调用方 Dispose 流的时候，连接也一并关掉。
 /// 没有这层的话，TCP 隧道每开一条流就会漏一个 TcpClient。
 /// </summary>

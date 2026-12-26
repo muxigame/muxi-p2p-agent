@@ -161,21 +161,15 @@ public static class QuicTunnel
             ApplicationProtocols = [new SslApplicationProtocol(Alpn)],
             ConnectionOptionsCallback = (connection, _, _) =>
             {
-                // 趁握手还没完成把包长锁住，服务器往玩家那个方向就靠这一处，见 MsQuicMtu
                 MsQuicMtu.Cap(connection);
                 return ValueTask.FromResult(new QuicServerConnectionOptions
                 {
                     DefaultStreamErrorCode = 0x0A,
                     DefaultCloseErrorCode = 0x0B,
                     IdleTimeout = IdleTimeout,
-                    // 监听侧也发 keepalive：只靠发起侧单边维持，对面一旦哑了就只能
-                    // 干等空闲超时，而那段时间玩家正在读条、链路上本来就没有数据。
                     KeepAliveInterval = KeepAliveInterval,
-                    // QUIC 的流额度是**累计**的，不显式给足的话客户端开不了几条就被拒。
-                    // 一局游戏里并发的流不多（每条 Minecraft 连接一条，外加保温探活），
-                    // 但累计数会随时间增长，所以给一个宽裕的值。实测不设这个的后果是
-                    // 第三条流被 QUIC_STATUS_ABORTED，而保温据此误判隧道已死。
                     MaxInboundBidirectionalStreams = 256,
+                    MaxInboundUnidirectionalStreams = 256,
                     ServerAuthenticationOptions = new SslServerAuthenticationOptions
                     {
                         ApplicationProtocols = [new SslApplicationProtocol(Alpn)],
@@ -206,6 +200,7 @@ public static class QuicTunnel
             IdleTimeout = IdleTimeout,
             KeepAliveInterval = KeepAliveInterval,
             MaxInboundBidirectionalStreams = 0,
+            MaxInboundUnidirectionalStreams = 256,
             ClientAuthenticationOptions = new SslClientAuthenticationOptions
             {
                 ApplicationProtocols = [new SslApplicationProtocol(Alpn)],

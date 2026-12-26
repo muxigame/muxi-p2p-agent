@@ -26,6 +26,7 @@ internal static class Program
 
         // `muxi-p2p-agent connect ...`: the connecting side as a local port forwarder (Connect.cs).
         if (args.Length > 0 && args[0] == "connect") return await Connect.RunAsync(args[1..]).ConfigureAwait(false);
+        if (args.Length > 0 && args[0] == "connect-daemon") return await Connect.RunDaemonAsync(args[1..]).ConfigureAwait(false);
         if (args.Length > 0 && args[0] == "selftest") return await SelfTest.RunAsync().ConfigureAwait(false);
 
         var listenPort = int.Parse(Value(args, "--port") ?? "25540");
@@ -40,6 +41,10 @@ internal static class Program
         var parts = target.Split(':');
         var targetHost = parts[0];
         var targetPort = parts.Length > 1 ? int.Parse(parts[1]) : 25565;
+        IPEndPoint? udpTarget = null;
+        var udpTargetRaw = Value(args, "--udp-target") ?? Environment.GetEnvironmentVariable("MUXI_UDP_TARGET");
+        if (!string.IsNullOrWhiteSpace(udpTargetRaw) && IPEndPoint.TryParse(udpTargetRaw.Trim(), out var parsedUdp))
+            udpTarget = parsedUdp;
         var sessions = new SessionTable();
 
         // 双栈监听：IPv6 直连和 IPv4 中继回来的流量都落在同一个端口上。
@@ -80,7 +85,7 @@ internal static class Program
             // 打洞服务先起来：它探到的出口候选要随 register 一起上报，客户端才知道
             // 该往哪打。探不到就退化成只有隧道和中转，不影响玩家进服。
             var punch = new PunchService(controlPlane, serverId, token, reflector,
-                targetHost, targetPort);
+                targetHost, targetPort, udpTarget);
             var control = new ControlPlane(controlPlane, serverId, token, listenPort, targetPort,
                 () => punch.Candidates);
             // 接线要在开跑之前：探测只花几秒，晚接一步就可能漏掉第一次通知，

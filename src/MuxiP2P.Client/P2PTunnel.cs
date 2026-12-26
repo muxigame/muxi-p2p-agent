@@ -24,7 +24,7 @@ namespace BatterMC.Core;
 ///      所以握手直接穿过刚打好的洞
 /// </summary>
 [SupportedOSPlatform("windows")]
-public sealed class P2PTunnel : IMuxiTunnel
+public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
 {
     /// <summary>反射器端口。多问几个才能发现自己的多个出口身份。</summary>
     private static readonly int[] ReflectorPorts = [45701, 45702, 45703];
@@ -32,6 +32,7 @@ public sealed class P2PTunnel : IMuxiTunnel
 
     private readonly QuicConnection _connection;
     private readonly IPEndPoint _peer;
+    private readonly SemaphoreSlim _datagramBudget = new(64, 64);
 
     /// <summary>
     /// 连接已经出过什么事。非空即已死。
@@ -54,6 +55,70 @@ public sealed class P2PTunnel : IMuxiTunnel
 
     public bool IsAlive => _fault is null && _connection.RemoteEndPoint is not null;
     public string Describe => $"P2P 直连 {_peer}";
+    public bool SupportsDatagrams => IsAlive;
+
+    public Task SendDatagramAsync(ReadOnlyMemory<byte> payload, CancellationToken ct)
+    {
+        if (!IsAlive || payload.Length == 0 || payload.Length > DatagramWire.MaxDatagramBytes)
+            return Task.CompletedTask;
+        // Bound concurrent in-flight datagram streams so congestion drops stale packets instead of queueing.
+        if (!_datagramBudget.Wait(0))
+            return Task.CompletedTask;
+        var copy = payload.ToArray();
+        _ = SendDatagramCoreAsync(copy, ct);
+        return Task.CompletedTask;
+    }
+
+    private async Task SendDatagramCoreAsync(byte[] payload, CancellationToken ct)
+    {
+        try
+        {
+            await using var stream = await _connection
+                .OpenOutboundStreamAsync(QuicStreamType.Unidirectional, ct)
+                .ConfigureAwait(false);
+            await DatagramWire.WriteAsync(stream, payload, ct).ConfigureAwait(false);
+            stream.CompleteWrites();
+        }
+        catch (Exception error) when (error is QuicException or ObjectDisposedException or IOException or OperationCanceledException)
+        {
+        }
+        finally
+        {
+            _datagramBudget.Release();
+        }
+    }
+
+    public async Task RunDatagramReceiveLoopAsync(Func<ReadOnlyMemory<byte>, ValueTask> onDatagram, CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested && IsAlive)
+            {
+                var stream = await _connection.AcceptInboundStreamAsync(ct).ConfigureAwait(false);
+                _ = ReadDatagramStreamAsync(stream, onDatagram, ct);
+            }
+        }
+        catch (Exception error) when (error is QuicException or ObjectDisposedException or OperationCanceledException)
+        {
+        }
+    }
+
+    private static async Task ReadDatagramStreamAsync(
+        QuicStream stream, Func<ReadOnlyMemory<byte>, ValueTask> onDatagram, CancellationToken ct)
+    {
+        await using (stream.ConfigureAwait(false))
+        {
+            try
+            {
+                var payload = await DatagramWire.ReadAsync(stream, ct).ConfigureAwait(false);
+                if (payload is not null)
+                    await onDatagram(payload).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is QuicException or ObjectDisposedException or IOException or OperationCanceledException)
+            {
+            }
+        }
+    }
 
     public async Task<Stream> OpenStreamAsync(CancellationToken ct)
     {

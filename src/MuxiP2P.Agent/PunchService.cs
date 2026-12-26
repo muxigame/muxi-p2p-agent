@@ -90,6 +90,7 @@ internal sealed class PunchService
     private readonly string _reflectorHost;
     private readonly string _targetHost;
     private readonly int _targetPort;
+    private readonly IPEndPoint? _udpTarget;
 
     private Socket? _socket;
     private volatile string[] _candidates = [];
@@ -113,7 +114,7 @@ internal sealed class PunchService
     private IPEndPoint? _reflector;
 
     public PunchService(string baseUrl, string serverId, string token, string reflectorHost,
-        string targetHost, int targetPort)
+        string targetHost, int targetPort, IPEndPoint? udpTarget = null)
     {
         _baseUrl = baseUrl.TrimEnd('/');
         _serverId = serverId;
@@ -123,6 +124,7 @@ internal sealed class PunchService
         _reflectorHost = reflectorHost;
         _targetHost = targetHost;
         _targetPort = targetPort;
+        _udpTarget = udpTarget;
     }
 
     /// <summary>
@@ -723,10 +725,25 @@ internal sealed class PunchService
                             ? mtu.Max == MsQuicMtu.Mtu ? $"包长锁定 {mtu.Max}" : $"包长 {mtu.Min}~{mtu.Max}（没锁住）"
                             : "包长上限读不到"));
 
-            while (!ct.IsCancellationRequested)
+            using var udpBridge = _udpTarget is not null ? new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)) : null;
+            using var dgCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            if (udpBridge is not null)
+                _ = SendUdpRepliesAsync(udpBridge, connection, dgCts.Token);
+
+            try
             {
-                var stream = await connection.AcceptInboundStreamAsync(ct).ConfigureAwait(false);
-                _ = ForwardAsync(stream, ct);
+                while (!ct.IsCancellationRequested)
+                {
+                    var stream = await connection.AcceptInboundStreamAsync(ct).ConfigureAwait(false);
+                    if (stream.Type == QuicStreamType.Unidirectional)
+                        _ = ForwardDatagramAsync(stream, udpBridge, ct);
+                    else
+                        _ = ForwardAsync(stream, ct);
+                }
+            }
+            finally
+            {
+                dgCts.Cancel();
             }
         }
         catch (Exception error) when (error is not OperationCanceledException)
@@ -738,6 +755,61 @@ internal sealed class PunchService
     /// <summary>一条 QUIC 流对应一条 Minecraft 连接，纯字节对拷。</summary>
     private async Task ForwardAsync(QuicStream stream, CancellationToken ct)
         => await ForwardStreamAsync(stream, ct).ConfigureAwait(false);
+
+    /// <summary>Unidirectional QUIC stream -> local UDP datagram target (non-HoL media lane).</summary>
+    private async Task ForwardDatagramAsync(QuicStream stream, UdpClient? udpBridge, CancellationToken ct)
+    {
+        await using (stream.ConfigureAwait(false))
+        {
+            if (udpBridge is null || _udpTarget is null) return;
+            try
+            {
+                var payload = await DatagramWire.ReadAsync(stream, ct).ConfigureAwait(false);
+                if (payload is not null)
+                    await udpBridge.SendAsync(payload, _udpTarget, ct).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is QuicException or IOException or SocketException
+                                              or ObjectDisposedException or OperationCanceledException)
+            {
+            }
+        }
+    }
+
+    private static async Task SendUdpRepliesAsync(UdpClient udpBridge, QuicConnection connection, CancellationToken ct)
+    {
+        using var budget = new SemaphoreSlim(64, 64);
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                var packet = await udpBridge.ReceiveAsync(ct).ConfigureAwait(false);
+                if (packet.Buffer.Length == 0 || packet.Buffer.Length > DatagramWire.MaxDatagramBytes) continue;
+                if (!budget.Wait(0)) continue;
+                var copy = packet.Buffer;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await using var stream = await connection
+                            .OpenOutboundStreamAsync(QuicStreamType.Unidirectional, ct)
+                            .ConfigureAwait(false);
+                        await DatagramWire.WriteAsync(stream, copy, ct).ConfigureAwait(false);
+                        stream.CompleteWrites();
+                    }
+                    catch (Exception error) when (error is QuicException or IOException or ObjectDisposedException or OperationCanceledException)
+                    {
+                    }
+                    finally
+                    {
+                        budget.Release();
+                    }
+                }, ct);
+            }
+        }
+        catch (Exception error) when (error is SocketException or ObjectDisposedException or OperationCanceledException)
+        {
+        }
+    }
 
     /// <summary>
     /// 一条逻辑流对应一条 Minecraft 连接。QUIC 的流和 TCP 复用出来的流在这里
