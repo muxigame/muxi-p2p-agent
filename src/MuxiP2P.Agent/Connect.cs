@@ -82,9 +82,10 @@ internal static class Connect
         if (tunnel is IDatagramTunnel dg && dg.SupportsDatagrams)
         {
             udpBridge = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            DatagramWire.PrepareBridge(udpBridge.Client);
             var udpPort = ((IPEndPoint)udpBridge.Client.LocalEndPoint!).Port;
             _ = RunUdpBridgeAsync(udpBridge, dg, lifetime.Token);
-            Emit("ready", ("port", port), ("udp_port", udpPort), ("route", tunnel.Describe));
+            Emit("ready", ("port", port), ("udp_port", udpPort), ("udp_raw", dg.RawDatagrams), ("route", tunnel.Describe));
         }
         else
         {
@@ -269,10 +270,13 @@ internal static class Connect
 
         UdpClient? udpBridge = null;
         int? udpPort = null;
+        var udpRaw = false;
         if (tunnel is IDatagramTunnel dg && dg.SupportsDatagrams)
         {
             udpBridge = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            DatagramWire.PrepareBridge(udpBridge.Client);
             udpPort = ((IPEndPoint)udpBridge.Client.LocalEndPoint!).Port;
+            udpRaw = dg.RawDatagrams;
             _ = RunUdpBridgeAsync(udpBridge, dg, linkCts.Token);
         }
 
@@ -282,7 +286,7 @@ internal static class Connect
         links[target] = managed;
 
         if (udpPort is { } up)
-            Emit("ready", ("id", id), ("target", target), ("port", port), ("udp_port", up), ("route", tunnel.Describe));
+            Emit("ready", ("id", id), ("target", target), ("port", port), ("udp_port", up), ("udp_raw", udpRaw), ("route", tunnel.Describe));
         else
             Emit("ready", ("id", id), ("target", target), ("port", port), ("route", tunnel.Describe));
 

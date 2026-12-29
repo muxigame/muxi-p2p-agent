@@ -35,6 +35,18 @@ muxi-p2p-agent --port <隧道监听端口> --target 127.0.0.1:<本机目标端�
 `--token`（或 `MUXI_TUNNEL_TOKEN`）是这台 agent 和信令之间的 HMAC 密钥，连接端用的 token 由
 信令从它派生。没有内置的反射器地址：不配 `--reflector`（或 `MUXI_REFLECTOR`）时不打洞。
 
+## 打洞后的共用通道
+
+UDP 打洞成功、两端版本都支持（候选里带 `x:hole1`）时，打出来的 UDP 口由协议库自己收发
+（`src/MuxiP2P.Protocol/Hole`）：
+
+- QUIC 跑在滑动窗口纠错码上面，丢包在它下面补回来，不再因为线路丢包降速；
+- 宿主程序的实时数据（例如远程桌面的画面）可以直接发 UDP 包，走同一个洞，不经 QUIC；
+- 两类数据共用一个发送节奏，QUIC 的小消息先走。
+
+对端是旧版本，或两端在同一局域网且没有丢包时，照旧直接用 QUIC。`MUXI_SHARED_HOLE=0` 关闭，
+`=1` 表示同一局域网也用。
+
 ## 来源
 
 从 `better-mc-remake`（启动器与端侧隧道工具）拆出，经 muxi-p2p（`86f9c17`）分到本仓；文件

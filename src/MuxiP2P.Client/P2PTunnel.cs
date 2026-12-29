@@ -32,6 +32,7 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
 
     private readonly QuicConnection _connection;
     private readonly IPEndPoint _peer;
+    private readonly SharedHole? _hole;
     private readonly SemaphoreSlim _datagramBudget = new(64, 64);
 
     /// <summary>
@@ -47,20 +48,27 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
     /// </summary>
     private volatile Exception? _fault;
 
-    private P2PTunnel(QuicConnection connection, IPEndPoint peer)
+    private P2PTunnel(QuicConnection connection, IPEndPoint peer, SharedHole? hole = null)
     {
         _connection = connection;
         _peer = peer;
+        _hole = hole;
     }
 
     public bool IsAlive => _fault is null && _connection.RemoteEndPoint is not null;
     public string Describe => $"P2P 直连 {_peer}";
     public bool SupportsDatagrams => IsAlive;
+    public bool RawDatagrams => _hole is not null;
 
     public Task SendDatagramAsync(ReadOnlyMemory<byte> payload, CancellationToken ct)
     {
         if (!IsAlive || payload.Length == 0 || payload.Length > DatagramWire.MaxDatagramBytes)
             return Task.CompletedTask;
+        if (_hole is not null)
+        {
+            _hole.SendMedia(payload.Span);
+            return Task.CompletedTask;
+        }
         // Bound concurrent in-flight datagram streams so congestion drops stale packets instead of queueing.
         if (!_datagramBudget.Wait(0))
             return Task.CompletedTask;
@@ -92,6 +100,12 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
     {
         try
         {
+            if (_hole is not null)
+            {
+                _hole.OnMedia = packet => _ = onDatagram(packet.ToArray()).AsTask();
+                while (IsAlive) await Task.Delay(1000, ct).ConfigureAwait(false);
+                return;
+            }
             while (!ct.IsCancellationRequested && IsAlive)
             {
                 var stream = await _connection.AcceptInboundStreamAsync(ct).ConfigureAwait(false);
@@ -380,11 +394,17 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
         // 放在这里是唯一可行的位置：socket 一关映射就是 QUIC 的了，那之后测出来的
         // 任何数字都分不清是洞的问题还是 QUIC 的问题——而这恰好是我们卡了最久的
         // 那个岔路口。整段不到一秒，而且一个包都收不到时会提前收手。
+        var plain = false;
         try
         {
+            // A shared hole is not handed over and its packets stay below the smallest size here:
+            // one round to warm the mapping up is enough, the others only cost time.
+            var plans = HoleLoadTest.Plans();
             var load = await HoleLoadTest.RequestAsync(
-                live, peer, rendezvous.Session, secret, HoleLoadTest.Plans(),
-                message => Log.Info("P2P " + message), ct).ConfigureAwait(false);
+                live, peer, rendezvous.Session, secret, rendezvous.PeerSharesHole ? plans.Take(1).ToList() : plans,
+                message => Log.Info("P2P " + message), ct,
+                rounds => plain = rendezvous.PeerSharesHole && !SharedHole.Always && HoleLoadTest.IsLocal(peer, rounds))
+                .ConfigureAwait(false);
             Log.Info("P2P " + HoleLoadTest.Summarize(load));
             // 压测能直接看出"路径 MTU 黑洞"这种病，而它在上层只会表现成一句
             // "带不动"。结论在这里就写出来，排查的人不用自己去读那几行直方图。
@@ -407,6 +427,12 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
         {
             // 压测只是诊断。它出任何问题都不该把一个已经打通的洞连带废掉。
             Log.Warn("洞压测异常，跳过：" + error.Message);
+        }
+
+        if (rendezvous.PeerSharesHole && !plain)
+        {
+            if (!ReferenceEquals(live, udp)) { try { udp.Close(); } catch { } }
+            return await OverSharedHoleAsync(live, peer, rendezvous.Session, secret, timing, ct).ConfigureAwait(false);
         }
 
         // 交接必须快：运营商 NAT 的 UDP 映射老化只有几十秒，socket 一关就得立刻
@@ -457,6 +483,27 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
         timing.Mark("QUIC握手");
         Log.Info($"P2P(UDP/QUIC) 隧道已建立 {peer}，本地端口 {livePort}，{DescribeMtu(connection)}");
         return new P2PTunnel(connection, peer);
+    }
+
+    /// <summary>Both ends keep the punched socket: QUIC goes through it over loopback, media next to it.</summary>
+    private static async Task<IMuxiTunnel?> OverSharedHoleAsync(
+        Socket live, IPEndPoint peer, ulong session, byte[] secret, PhaseTimer timing, CancellationToken ct)
+    {
+        var hole = new SharedHole(live, peer, secret, session, initiator: true, Log.Info);
+        try
+        {
+            hole.Start();
+            var connection = await QuicTunnel.ConnectAsync(
+                new IPEndPoint(IPAddress.Loopback, 0), hole.Entrance, SharedHole.QuicMtu, ct).ConfigureAwait(false);
+            timing.Mark("QUIC握手");
+            Log.Info($"P2P(UDP/QUIC) tunnel to {peer} through a shared hole, {DescribeMtu(connection)}; {hole.Describe()}");
+            return new P2PTunnel(connection, peer, hole);
+        }
+        catch
+        {
+            hole.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -678,7 +725,7 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
     internal readonly record struct Rendezvous(
         ulong Session, IReadOnlyList<IPEndPoint> PeerCandidates, DateTimeOffset PunchAt,
         IReadOnlyList<IPEndPoint> PeerTcpCandidates, bool PeerTcpEndpointIndependent,
-        IReadOnlyList<IPEndPoint> PeerAlternates, NatProfile? PeerProfile = null);
+        IReadOnlyList<IPEndPoint> PeerAlternates, NatProfile? PeerProfile = null, bool PeerSharesHole = false);
 
     /// <summary>
     /// TCP 候选在同一个候选列表里传，加 "t:" 前缀区分。
@@ -710,6 +757,7 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
         var tcpTag = P2PTags.TcpTagFor(myTcpAddressDependent);
         var all = mine.Select(x => x.ToString())
             .Concat(mineTcp.Select(x => tcpTag + x)).ToList();
+        if (SharedHole.Enabled && mine.Count > 0) all.Add(SharedHole.Tag);
         // NAT 画像条目放最后：控制面最多收 16 条，老 agent 解析不了会自然跳过。
         if (natTag is not null) all.Add(natTag);
         for (var i = 0; i < all.Count; i++)
@@ -733,12 +781,18 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
         // 候选类型必然一致，而混进来的老前缀条目只说明对端版本旧，不说明它对称。
         var peerTcpEim = false;
         NatProfile? peerProfile = null;
+        var sharesHole = false;
         if (root.TryGetProperty("peerCandidates", out var list) && list.ValueKind == JsonValueKind.Array)
             foreach (var item in list.EnumerateArray())
             {
                 if (NatProfile.TryParseTag(item.GetString() ?? "", out var tagged))
                 {
                     peerProfile = tagged;
+                    continue;
+                }
+                if (item.GetString() == SharedHole.Tag)
+                {
+                    sharesHole = SharedHole.Enabled;
                     continue;
                 }
                 if (P2PTags.TryStripAlternate(item.GetString() ?? "", out var alternate))
@@ -763,7 +817,7 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
             : root.TryGetProperty("punchAt", out var at) && at.TryGetDouble(out var seconds)
                 ? DateTimeOffset.FromUnixTimeMilliseconds((long)(seconds * 1000))
                 : DateTimeOffset.UtcNow.AddSeconds(1);
-        return new Rendezvous(session, peers, punchAt, peersTcp, peerTcpEim, alternates, peerProfile);
+        return new Rendezvous(session, peers, punchAt, peersTcp, peerTcpEim, alternates, peerProfile, sharesHole);
     }
 
     /// <summary>
@@ -805,6 +859,12 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
                 .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
         }
         catch { }
+        if (_hole is not null)
+        {
+            Log.Info($"shared hole to {_peer}: {_hole.Describe()}");
+            await Task.Delay(SharedHole.Farewell).ConfigureAwait(false);
+            _hole.Dispose();
+        }
         Log.Info($"P2P 隧道 {_peer} 已关闭");
     }
 }

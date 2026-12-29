@@ -147,21 +147,25 @@ public static class QuicTunnel
     /// 在 Windows 上绑 <c>[::]</c> 再接 IPv4 客户端会在握手阶段回 TLS
     /// <c>UserCanceled</c>，所以这里按实际族绑，不依赖双栈。
     /// </summary>
-    public static async Task<QuicListener> ListenAsync(
+    public static Task<QuicListener> ListenAsync(
         int localPort, X509Certificate2 certificate,
         System.Net.Sockets.AddressFamily family, CancellationToken ct)
-    {
         // IPv4 绑打洞用的同一个地址（有 VPN 时是物理网卡，见 Egress），否则 QUIC 又绕回 TUN
-        var any = family == System.Net.Sockets.AddressFamily.InterNetworkV6
+        => ListenAsync(new IPEndPoint(family == System.Net.Sockets.AddressFamily.InterNetworkV6
             ? IPAddress.IPv6Any
-            : Egress.V4;
+            : Egress.V4, localPort), certificate, MsQuicMtu.Mtu, ct);
+
+    /// <summary>Listen on exactly this address; <paramref name="mtu"/> caps the packets this side sends.</summary>
+    public static async Task<QuicListener> ListenAsync(
+        IPEndPoint local, X509Certificate2 certificate, ushort mtu, CancellationToken ct)
+    {
         var options = new QuicListenerOptions
         {
-            ListenEndPoint = new IPEndPoint(any, localPort),
+            ListenEndPoint = local,
             ApplicationProtocols = [new SslApplicationProtocol(Alpn)],
             ConnectionOptionsCallback = (connection, _, _) =>
             {
-                MsQuicMtu.Cap(connection);
+                MsQuicMtu.Cap(connection, mtu);
                 return ValueTask.FromResult(new QuicServerConnectionOptions
                 {
                     DefaultStreamErrorCode = 0x0A,
@@ -183,17 +187,22 @@ public static class QuicTunnel
     }
 
     /// <summary>发起的一侧：从 <paramref name="localPort"/> 连到打洞确认的对端地址。</summary>
-    public static async Task<QuicConnection> ConnectAsync(
+    public static Task<QuicConnection> ConnectAsync(
         int localPort, IPEndPoint peer, CancellationToken ct)
+        // 必须和打洞用的是同一个本地端口，否则 NAT 映射对不上，等于白打
+        => ConnectAsync(new IPEndPoint(
+            peer.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
+                ? IPAddress.IPv6Any
+                : Egress.V4,
+            localPort), peer, MsQuicMtu.Mtu, ct);
+
+    /// <summary>Connect from exactly this address; <paramref name="mtu"/> caps the packets this side sends.</summary>
+    public static async Task<QuicConnection> ConnectAsync(
+        IPEndPoint local, IPEndPoint peer, ushort mtu, CancellationToken ct)
     {
         var options = new QuicClientConnectionOptions
         {
-            // 必须和打洞用的是同一个本地端口，否则 NAT 映射对不上，等于白打
-            LocalEndPoint = new IPEndPoint(
-                peer.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
-                    ? IPAddress.IPv6Any
-                    : Egress.V4,
-                localPort),
+            LocalEndPoint = local,
             RemoteEndPoint = peer,
             DefaultStreamErrorCode = 0x0A,
             DefaultCloseErrorCode = 0x0B,
@@ -210,6 +219,6 @@ public static class QuicTunnel
             },
         };
         // 在握手启动之前锁住包长，见 MsQuicMtu.ConnectAsync
-        return await MsQuicMtu.ConnectAsync(options, ct).ConfigureAwait(false);
+        return await MsQuicMtu.ConnectAsync(options, mtu, ct).ConfigureAwait(false);
     }
 }

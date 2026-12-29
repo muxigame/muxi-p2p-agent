@@ -41,12 +41,21 @@ public static class MsQuicMtu
     /// <summary>锁定的 MTU。起步值和上限都是它，于是没有试探空间。</summary>
     public const ushort Mtu = 1280;
 
+    /// <summary>
+    /// Packets a transfer starts with. msquic's 10 are few for a path of 200 ms: each doubling takes
+    /// a round trip, and it starts over after a second of silence. Browsers use 32.
+    /// </summary>
+    private const uint InitialWindow = 32;
+
     private const uint ApiVersion = 2;
     private const uint ParamGlobalSettings = 0x01000005;
     private const uint ParamConnSettings = 0x05000004;
+    private const uint ParamConnStreamScheduling = 0x0500000C;
 
     // QUIC_SETTINGS 里的位置（msquic 2.x 的 msquic.h，只追加不改动）：IsSetFlags 第 22、23 位，
     // 字段在第 102、104 字节。第一次用之前先读一份全局设置核对这两处像不像 MTU。
+    private const int IsSetInitialWindow = 11;
+    private const int InitialWindowOffset = 68;
     private const int IsSetMinimumMtu = 22;
     private const int IsSetMaximumMtu = 23;
     private const int MinimumMtuOffset = 102;
@@ -71,20 +80,37 @@ public static class MsQuicMtu
     /// <summary>
     /// 给一条还没完成握手的连接锁包长。监听侧在连接选项回调里调，发起侧见
     /// <see cref="ConnectAsync"/>。锁不上返回 false，连接照常用。
+    ///
+    /// Also makes msquic serve its streams in turn. By default it sends them in the order they
+    /// became ready, so one file copy keeps every keystroke waiting until its window is empty
+    /// (measured at 208 ms round trip: 1.4 to 3.9 s, or no answer at all; in turn: 0.25 s).
     /// </summary>
-    public static bool Cap(QuicConnection connection)
+    public static bool Cap(QuicConnection connection, ushort mtu = Mtu)
     {
         var api = Native.Value.Api;
         if (api is null || HandleOf(connection) is not { } handle) return false;
+        InTurn(api, handle);
         var settings = new byte[api.SettingsSize];
-        BinaryPrimitives.WriteUInt64LittleEndian(settings, (1UL << IsSetMinimumMtu) | (1UL << IsSetMaximumMtu));
-        BinaryPrimitives.WriteUInt16LittleEndian(settings.AsSpan(MinimumMtuOffset), Mtu);
-        BinaryPrimitives.WriteUInt16LittleEndian(settings.AsSpan(MaximumMtuOffset), Mtu);
+        BinaryPrimitives.WriteUInt64LittleEndian(settings, (1UL << IsSetInitialWindow) | (1UL << IsSetMinimumMtu) | (1UL << IsSetMaximumMtu));
+        BinaryPrimitives.WriteUInt32LittleEndian(settings.AsSpan(InitialWindowOffset), InitialWindow);
+        BinaryPrimitives.WriteUInt16LittleEndian(settings.AsSpan(MinimumMtuOffset), mtu);
+        BinaryPrimitives.WriteUInt16LittleEndian(settings.AsSpan(MaximumMtuOffset), mtu);
         var buffer = Marshal.AllocHGlobal(settings.Length);
         try
         {
             Marshal.Copy(settings, 0, buffer, settings.Length);
             return api.SetParam(handle, ParamConnSettings, (uint)settings.Length, buffer) >= 0;
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private static void InTurn(Api api, IntPtr handle)
+    {
+        var buffer = Marshal.AllocHGlobal(4);
+        try
+        {
+            Marshal.WriteInt32(buffer, 1); // QUIC_STREAM_SCHEDULING_SCHEME_ROUND_ROBIN
+            api.SetParam(handle, ParamConnStreamScheduling, 4, buffer);
         }
         finally { Marshal.FreeHGlobal(buffer); }
     }
@@ -110,7 +136,7 @@ public static class MsQuicMtu
     /// </summary>
     [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "反射失败时退回公开接口")]
     [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "反射失败时退回公开接口")]
-    public static async Task<QuicConnection> ConnectAsync(QuicClientConnectionOptions options, CancellationToken ct)
+    public static async Task<QuicConnection> ConnectAsync(QuicClientConnectionOptions options, ushort mtu, CancellationToken ct)
     {
         var type = typeof(QuicConnection);
         var ctor = type.GetConstructor(BindingFlags.NonPublic | BindingFlags.Instance, Type.EmptyTypes);
@@ -133,7 +159,7 @@ public static class MsQuicMtu
         var connection = (QuicConnection)ctor.Invoke(null);
         try
         {
-            Cap(connection);
+            Cap(connection, mtu);
             using var handshake = CancellationTokenSource.CreateLinkedTokenSource(ct);
             if (options.HandshakeTimeout > TimeSpan.Zero) handshake.CancelAfter(options.HandshakeTimeout);
             try
@@ -186,6 +212,8 @@ public static class MsQuicMtu
                 .Select(m => m.FileName)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
+            // macOS lists only the main program there; loading the same file again gives the same copy
+            if (loaded.Count == 0 && OperatingSystem.IsMacOS()) loaded = MacCandidates().Where(File.Exists).Take(1).ToList();
             if (loaded.Count != 1)
                 return (null, loaded.Count == 0 ? "进程里找不到 msquic" : "进程里加载了多份 msquic");
             var open = Marshal.GetDelegateForFunctionPointer<OpenVersionFn>(
@@ -199,6 +227,8 @@ public static class MsQuicMtu
             if (global is null) return (null, "读不到 msquic 设置");
             var min = BinaryPrimitives.ReadUInt16LittleEndian(global.AsSpan(MinimumMtuOffset));
             var max = BinaryPrimitives.ReadUInt16LittleEndian(global.AsSpan(MaximumMtuOffset));
+            if (BinaryPrimitives.ReadUInt32LittleEndian(global.AsSpan(InitialWindowOffset)) is 0 or > 10_000)
+                return (null, "msquic 设置布局和预期不符（起始窗口）");
             // 默认值各版本不一样（实测起步 1288 或 1248），上限 1500。只要像 MTU 就说明位置没读错。
             if (min is < 1248 or > 1500 || max < min || max > 9000)
                 return (null, $"msquic 设置布局和预期不符（{min}/{max}）");
@@ -208,6 +238,17 @@ public static class MsQuicMtu
         {
             return (null, "包长锁定不可用：" + error.Message);
         }
+    }
+
+    /// <summary>Where .NET looks for msquic on macOS, in its order.</summary>
+    private static IEnumerable<string> MacCandidates()
+    {
+        var folders = new List<string> { AppContext.BaseDirectory };
+        if (AppContext.GetData("NATIVE_DLL_SEARCH_DIRECTORIES") is string search)
+            folders.AddRange(search.Split(':', StringSplitOptions.RemoveEmptyEntries));
+        if (Environment.GetEnvironmentVariable("DYLD_LIBRARY_PATH") is { Length: > 0 } extra)
+            folders.InsertRange(0, extra.Split(':', StringSplitOptions.RemoveEmptyEntries));
+        return folders.SelectMany(f => new[] { Path.Combine(f, "libmsquic.2.dylib"), Path.Combine(f, "libmsquic.dylib") });
     }
 
     private static byte[]? Get(GetParamFn getParam, IntPtr handle, uint param)

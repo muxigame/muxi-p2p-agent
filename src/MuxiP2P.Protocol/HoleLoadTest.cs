@@ -124,7 +124,7 @@ public static class HoleLoadTest
     private static readonly TimeSpan FirstRequestWait = TimeSpan.FromMilliseconds(600);
 
     public sealed record RoundResult(
-        int Size, int Asked, int Received, TimeSpan Span, int FirstSeq, int LastSeq, int[] Bins)
+        int Size, int Asked, int Received, TimeSpan Span, int FirstSeq, int LastSeq, int[] Bins, TimeSpan FirstAfter = default)
     {
         public double KbPerSecond => Span > TimeSpan.Zero
             ? Received * (double)Size / 1024.0 / Span.TotalSeconds
@@ -242,7 +242,7 @@ public static class HoleLoadTest
         // 速率按"数据实际在路上的那段"算，不能按整个窗口——窗口里含着等请求被应答
         // 的往返时间，拿它做分母会把速率算低一半还多。
         var span = lastArrival > firstArrival ? lastArrival - firstArrival : watch.Elapsed;
-        var result = new RoundResult(size, count, received, span, first, last, bins);
+        var result = new RoundResult(size, count, received, span, first, last, bins, firstArrival);
 
         // 把结果告诉对端，好让服务端日志里也留一行——线上出问题时我们能拿到的
         // 往往只有服务端日志。
@@ -271,7 +271,7 @@ public static class HoleLoadTest
     public static async Task<List<RoundResult>> RequestAsync(
         Socket socket, IPEndPoint peer, ulong session, byte[] secret,
         IReadOnlyList<(int Size, int Count, int RateKb)> plans,
-        Action<string>? log, CancellationToken ct)
+        Action<string>? log, CancellationToken ct, Func<List<RoundResult>, bool>? plain = null)
     {
         var results = new List<RoundResult>();
         var buffer = new byte[65535];
@@ -325,7 +325,8 @@ public static class HoleLoadTest
         //
         // 连发三次：丢一个 LoadDone 的代价不小——对端要等满宽限（1.3 秒）才放开端口，
         // 我们的 QUIC Initial 和它的第一次重传都会落在那之前被吞掉。
-        var done = PunchProtocol.Build(PunchProtocol.Kind.LoadDone, session, 0, secret);
+        var done = PunchProtocol.Build(
+            PunchProtocol.Kind.LoadDone, session, plain?.Invoke(results) == true ? PlainQuic : 0, secret);
         for (var i = 0; i < 3; i++)
         {
             try { await socket.SendToAsync(done, SocketFlags.None, peer, ct).ConfigureAwait(false); }
@@ -361,12 +362,13 @@ public static class HoleLoadTest
     /// 有它就不必等对端 250ms 后的重发。
     /// </param>
     /// <param name="peerFinished">打洞时就已经收到对端的 LoadDone：它不会再问了，直接返回。</param>
-    public static async Task RespondAsync(
+    /// <returns>True when the peer wants plain QUIC although both ends could share the hole.</returns>
+    public static async Task<bool> RespondAsync(
         Socket socket, IPEndPoint peer, ulong session, byte[] secret,
         Action<string>? log, CancellationToken ct, ulong? firstRequest = null,
-        bool peerFinished = false)
+        ulong? peerFinished = null)
     {
-        if (peerFinished && firstRequest is null) return;
+        if (peerFinished is { } said && firstRequest is null) return said == PlainQuic;
         var overall = Stopwatch.StartNew();
         var served = 0;
         // 第一个请求等 600ms，之后每轮只等一小会儿——理由见两个常量各自的注释。
@@ -387,7 +389,8 @@ public static class HoleLoadTest
                 var next = await NextRequestAsync(
                         socket, peer, session, secret, patience, overall, log, ct)
                     .ConfigureAwait(false);
-                if (next is null) return;
+                if (next is null) return peerFinished == PlainQuic;
+                if (next.Value.Plan.Count == 0) return true;
                 plan = next.Value.Plan;
                 // 同一个计划紧接着又来一次，是对端在我们推数据期间按 250ms 重发的请求，
                 // 不是新的一轮。照推的话一轮会被推好几遍：白白拖后后面几轮（请求方会把
@@ -409,6 +412,26 @@ public static class HoleLoadTest
             log?.Invoke($"洞压测：已按 {rateKb} KB/s 推出 {wanted} 个 {packetSize} 字节包");
             patience = NextRoundGrace;
         }
+        return peerFinished == PlainQuic;
+    }
+
+    /// <summary>What LoadDone carries when plain QUIC follows instead of a shared hole.</summary>
+    public const ulong PlainQuic = 1;
+
+    /// <summary>
+    /// Is the peer on this very network, over a path that needs no help? Then plain QUIC is faster: a
+    /// shared hole costs a multiple of the work per packet, which only a path that loses packets pays back.
+    /// A private address alone says little, a VPN has them too, so the round just run has to agree.
+    /// </summary>
+    public static bool IsLocal(IPEndPoint peer, IReadOnlyList<RoundResult> rounds)
+    {
+        var address = peer.Address.IsIPv4MappedToIPv6 ? peer.Address.MapToIPv4() : peer.Address;
+        var b = address.GetAddressBytes();
+        var near = IPAddress.IsLoopback(address) || address.IsIPv6LinkLocal || address.IsIPv6UniqueLocal
+            || b.Length == 4 && (b[0] == 10 || b[0] == 172 && b[1] is >= 16 and < 32 || b[0] == 192 && b[1] == 168
+                                 || b[0] == 169 && b[1] == 254);
+        return near && rounds is [{ Received: > 0 } round, ..]
+            && round.LossRatio <= 0.01 && round.FirstAfter < TimeSpan.FromMilliseconds(20);
     }
 
     private static bool IsSanePlan((int Size, int Count, int RateKb) plan) =>
@@ -416,6 +439,7 @@ public static class HoleLoadTest
 
     /// <summary>
     /// 等下一个压测请求。等到就返回它的参数和实际来源，等不到就返回 null（该收摊了）。
+    /// An empty plan: the peer has finished and plain QUIC follows.
     ///
     /// 顺路收到的回报就记一行——线上出问题时我们能拿到的往往只有服务端日志。
     ///
@@ -453,7 +477,9 @@ public static class HoleLoadTest
             if (got.RemoteEndPoint is not IPEndPoint from) continue;
             // 对端已经开始发 QUIC 了（长首部、至少 1200 字节的 Initial）：说明它问完了、
             // 只是 LoadDone 丢了。立刻放开端口，这个 Initial 被我们吃掉，但它的重传能赶上。
-            if (got.ReceivedBytes >= 1200 && (buffer[0] & 0xC0) == 0xC0) return null;
+            if (got.ReceivedBytes >= 1200 && (buffer[0] & 0xC0) == 0xC0) return (default, from);
+            // The same with a shared hole: the packet we just ate comes back out of the next repair.
+            if (HoleEngine.Resembles(buffer.AsSpan(0, got.ReceivedBytes))) return null;
             if (PunchProtocol.Parse(buffer.AsSpan(0, got.ReceivedBytes), secret)
                 is not { } packet || packet.Session != session) continue;
 
@@ -465,7 +491,7 @@ public static class HoleLoadTest
             }
             // 对端说问完了，立刻收摊——这个端口马上要给 QUIC 监听用，多占一毫秒
             // 都是对端第一个 Initial 被丢掉的风险。
-            if (packet.Type == PunchProtocol.Kind.LoadDone) return null;
+            if (packet.Type == PunchProtocol.Kind.LoadDone) return packet.Nonce == PlainQuic ? (default, from) : null;
             if (packet.Type != PunchProtocol.Kind.LoadRequest) continue;
 
             var plan = PunchProtocol.DecodeLoadPlan(packet.Nonce);

@@ -23,12 +23,19 @@ public interface IMuxiTunnel : IAsyncDisposable
 }
 
 /// <summary>
-/// Optional non-head-of-line-blocking datagram channel over an existing tunnel
-/// (implemented with independent QUIC unidirectional streams).
+/// Optional non-head-of-line-blocking datagram channel over an existing tunnel: plain UDP next to
+/// QUIC in a <see cref="SharedHole"/>, or independent QUIC unidirectional streams with older peers.
 /// </summary>
 public interface IDatagramTunnel
 {
     bool SupportsDatagrams { get; }
+
+    /// <summary>
+    /// The datagrams are plain UDP: lost ones stay lost and QUIC's congestion control does not hold
+    /// them back. False: they travel as reliable QUIC streams.
+    /// </summary>
+    bool RawDatagrams { get; }
+
     Task SendDatagramAsync(ReadOnlyMemory<byte> payload, CancellationToken ct);
     Task RunDatagramReceiveLoopAsync(Func<ReadOnlyMemory<byte>, ValueTask> onDatagram, CancellationToken ct);
 }
@@ -37,6 +44,24 @@ public interface IDatagramTunnel
 public static class DatagramWire
 {
     public const int MaxDatagramBytes = 4096;
+
+    /// <summary>
+    /// The loopback socket to the media process. Room for a whole picture: it arrives as some
+    /// hundred packets at once, and Windows keeps only 64 KB by default. And Windows must not turn
+    /// "nobody listens on that port yet" into an error of the next receive, which ended the bridge.
+    /// </summary>
+    public static void PrepareBridge(System.Net.Sockets.Socket bridge)
+    {
+        if (OperatingSystem.IsWindows())
+            try { bridge.IOControl(unchecked((int)0x9800000C), [0, 0, 0, 0], null); }
+            catch (System.Net.Sockets.SocketException) { }
+        try
+        {
+            bridge.ReceiveBufferSize = 2 << 20;
+            bridge.SendBufferSize = 1 << 20;
+        }
+        catch (System.Net.Sockets.SocketException) { }
+    }
 
     public static async Task WriteAsync(Stream stream, ReadOnlyMemory<byte> payload, CancellationToken ct)
     {

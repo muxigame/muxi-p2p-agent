@@ -135,6 +135,8 @@ internal sealed class PunchService
     /// </summary>
     public IReadOnlyList<string> Candidates =>
         [.. _candidates,
+         // early in the list: the control plane keeps 16 entries
+         .. (_candidates.Length > 0 && SharedHole.Enabled ? new[] { SharedHole.Tag } : Array.Empty<string>()),
          .. _spareCandidates.Select(x => P2PTags.UdpAlternate + x),
          .. (TcpPunchEnabled ? _tcpCandidates : [])
              .Select(x => P2PTags.TcpTagFor(_tcpAddressDependent) + x),
@@ -498,7 +500,7 @@ internal sealed class PunchService
     private readonly record struct PunchRequest(
         ulong Session, IReadOnlyList<IPEndPoint> Candidates, DateTimeOffset PunchAt,
         IReadOnlyList<IPEndPoint> TcpCandidates, bool PeerTcpEndpointIndependent,
-        NatProfile? PeerProfile = null);
+        NatProfile? PeerProfile = null, bool PeerSharesHole = false);
 
     private async Task<List<PunchRequest>> PollAsync(CancellationToken ct)
     {
@@ -542,6 +544,7 @@ internal sealed class PunchService
             // 混进来的老前缀条目只说明对端版本旧。
             var peerTcpEim = false;
             NatProfile? peerProfile = null;
+            var sharesHole = false;
             if (item.TryGetProperty("candidates", out var candidates))
                 foreach (var candidate in candidates.EnumerateArray())
                 {
@@ -549,6 +552,11 @@ internal sealed class PunchService
                     if (NatProfile.TryParseTag(text, out var tagged))
                     {
                         peerProfile = tagged;
+                        continue;
+                    }
+                    if (text == SharedHole.Tag)
+                    {
+                        sharesHole = SharedHole.Enabled;
                         continue;
                     }
                     var isTcp = P2PTags.TryStripTcp(text, out text, out var eim);
@@ -570,7 +578,7 @@ internal sealed class PunchService
                     ? DateTimeOffset.FromUnixTimeMilliseconds((long)(seconds * 1000))
                     : DateTimeOffset.UtcNow;
             if (peers.Count > 0 || tcpPeers.Count > 0)
-                result.Add(new PunchRequest(session, peers, at, tcpPeers, peerTcpEim, peerProfile));
+                result.Add(new PunchRequest(session, peers, at, tcpPeers, peerTcpEim, peerProfile, sharesHole));
         }
         return result;
     }
@@ -664,11 +672,12 @@ internal sealed class PunchService
         // 映射按本地端口记账，预热和 QUIC 监听都必须落在赢的那一个上。
         var live = outcome.Winner ?? socket;
         var livePort = live.LocalEndPoint is IPEndPoint live4 ? live4.Port : localPort;
+        var plain = false; // the peer is on this network and wants QUIC without the hole
         if (outcome.Success)
         {
             try
             {
-                await HoleLoadTest.RespondAsync(
+                plain = await HoleLoadTest.RespondAsync(
                         live, outcome.Peer!, request.Session, punchSecret,
                         message => Program.Log(message), ct, outcome.PeerLoadRequest,
                         outcome.PeerFinished)
@@ -680,15 +689,24 @@ internal sealed class PunchService
             }
         }
 
-        // 无论成败这个 socket 都不再复用：成功了要把端口让给 QUIC，失败了 NAT 上
-        // 已经留下一堆指向错误地址的映射，换一个干净的更省事。它在取走的那一刻就已经
-        // 不是 _socket 了（见 TakeSocket），这里只管关自己手上的。
-        try { live.Close(); } catch { }
-        if (!ReferenceEquals(live, socket)) { try { socket.Close(); } catch { } }
+        // With a peer that can share the hole the winning socket stays open and QUIC goes through it.
+        if (outcome.Success && request.PeerSharesHole && !plain)
+        {
+            if (!ReferenceEquals(live, socket)) { try { socket.Close(); } catch { } }
+            _ = ServeSharedAsync(live, outcome.Peer!, request.Session, punchSecret, ct);
+        }
+        else
+        {
+            // 无论成败这个 socket 都不再复用：成功了要把端口让给 QUIC，失败了 NAT 上
+            // 已经留下一堆指向错误地址的映射，换一个干净的更省事。它在取走的那一刻就已经
+            // 不是 _socket 了（见 TakeSocket），这里只管关自己手上的。
+            try { live.Close(); } catch { }
+            if (!ReferenceEquals(live, socket)) { try { socket.Close(); } catch { } }
 
-        // UDP 通了就马上起 QUIC 监听，这一步不能排在 TCP 后面。
-        if (outcome.Success) _ = ServeAsync(livePort, outcome.Peer!, ct);
-        else Program.Log($"UDP 打洞未成功（发出 {outcome.Sent}、收到 {outcome.PunchesHeard}）");
+            // UDP 通了就马上起 QUIC 监听，这一步不能排在 TCP 后面。
+            if (outcome.Success) _ = ServeAsync(livePort, outcome.Peer!, ct);
+            else Program.Log($"UDP 打洞未成功（发出 {outcome.Sent}、收到 {outcome.PunchesHeard}）");
+        }
 
         // 结果汇总放到后台，纯粹为了留一行日志，不挡这次 poll 的下一个请求。
         _ = tcpServed.ContinueWith(_ =>
@@ -714,41 +732,80 @@ internal sealed class PunchService
                 .ListenAsync(localPort, certificate, AddressFamily.InterNetwork, ct)
                 .ConfigureAwait(false);
             Program.Log($"P2P 监听已就绪 :{localPort}，等待 {peer} 接入");
-
-            using var accept = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            accept.CancelAfter(TimeSpan.FromSeconds(20));
-            await using var connection = await listener.AcceptConnectionAsync(accept.Token)
-                .ConfigureAwait(false);
-            // 包长锁没锁住要写进日志：没锁住的连接跑久了大包过不去，游戏会卡住而连接看着活着
-            Program.Log($"P2P 连接已建立 {connection.RemoteEndPoint}，" +
-                        (MsQuicMtu.Read(connection) is { } mtu
-                            ? mtu.Max == MsQuicMtu.Mtu ? $"包长锁定 {mtu.Max}" : $"包长 {mtu.Min}~{mtu.Max}（没锁住）"
-                            : "包长上限读不到"));
-
-            using var udpBridge = _udpTarget is not null ? new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)) : null;
-            using var dgCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            if (udpBridge is not null)
-                _ = SendUdpRepliesAsync(udpBridge, connection, dgCts.Token);
-
-            try
-            {
-                while (!ct.IsCancellationRequested)
-                {
-                    var stream = await connection.AcceptInboundStreamAsync(ct).ConfigureAwait(false);
-                    if (stream.Type == QuicStreamType.Unidirectional)
-                        _ = ForwardDatagramAsync(stream, udpBridge, ct);
-                    else
-                        _ = ForwardAsync(stream, ct);
-                }
-            }
-            finally
-            {
-                dgCts.Cancel();
-            }
+            await ServeAsync(listener, null, ct).ConfigureAwait(false);
         }
         catch (Exception error) when (error is not OperationCanceledException)
         {
             Program.Log($"P2P 服务结束：{error.Message}");
+        }
+    }
+
+    /// <summary>The same over a shared hole: QUIC listens on loopback, the hole brings it the peer's packets.</summary>
+    private async Task ServeSharedAsync(Socket live, IPEndPoint peer, ulong session, byte[] secret, CancellationToken ct)
+    {
+        using var hole = new SharedHole(live, peer, secret, session, initiator: false, Program.Log);
+        try
+        {
+            await using var listener = await QuicTunnel
+                .ListenAsync(new IPEndPoint(IPAddress.Loopback, 0), QuicTunnel.SharedEphemeralCertificate, SharedHole.QuicMtu, ct)
+                .ConfigureAwait(false);
+            hole.Start(listener.LocalEndPoint);
+            Program.Log($"P2P shared hole ready on {live.LocalEndPoint}, waiting for {peer}");
+            await ServeAsync(listener, hole, ct).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            Program.Log($"P2P 服务结束：{error.Message}");
+        }
+        Program.Log($"shared hole to {peer}: {hole.Describe()}");
+        await Task.Delay(SharedHole.Farewell, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    /// <summary>Take the one connection this hole was made for and serve its streams until it ends.</summary>
+    private async Task ServeAsync(QuicListener listener, SharedHole? hole, CancellationToken ct)
+    {
+        using var accept = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        accept.CancelAfter(TimeSpan.FromSeconds(20));
+        await using var connection = await listener.AcceptConnectionAsync(accept.Token)
+            .ConfigureAwait(false);
+        // 包长锁没锁住要写进日志：没锁住的连接跑久了大包过不去，游戏会卡住而连接看着活着
+        Program.Log($"P2P 连接已建立 {connection.RemoteEndPoint}，" +
+                    (MsQuicMtu.Read(connection) is { } mtu
+                        ? mtu.Max == mtu.Min ? $"包长锁定 {mtu.Max}" : $"包长 {mtu.Min}~{mtu.Max}（没锁住）"
+                        : "包长上限读不到"));
+
+        using var udpBridge = _udpTarget is not null ? new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)) : null;
+        using var dgCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (udpBridge is not null)
+        {
+            DatagramWire.PrepareBridge(udpBridge.Client);
+            if (hole is not null)
+            {
+                var target = _udpTarget!.Serialize();
+                hole.OnMedia = packet =>
+                {
+                    try { udpBridge.Client.SendTo(packet, SocketFlags.None, target); }
+                    catch (Exception error) when (error is SocketException or ObjectDisposedException) { }
+                };
+            }
+            _ = SendUdpRepliesAsync(udpBridge, connection, hole, dgCts.Token);
+        }
+
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                var stream = await connection.AcceptInboundStreamAsync(ct).ConfigureAwait(false);
+                if (stream.Type == QuicStreamType.Unidirectional)
+                    _ = ForwardDatagramAsync(stream, udpBridge, ct);
+                else
+                    _ = ForwardAsync(stream, ct);
+            }
+        }
+        finally
+        {
+            dgCts.Cancel();
+            if (hole is not null) hole.OnMedia = null;
         }
     }
 
@@ -775,7 +832,8 @@ internal sealed class PunchService
         }
     }
 
-    private static async Task SendUdpRepliesAsync(UdpClient udpBridge, QuicConnection connection, CancellationToken ct)
+    private static async Task SendUdpRepliesAsync(
+        UdpClient udpBridge, QuicConnection connection, SharedHole? hole, CancellationToken ct)
     {
         using var budget = new SemaphoreSlim(64, 64);
         try
@@ -784,6 +842,11 @@ internal sealed class PunchService
             {
                 var packet = await udpBridge.ReceiveAsync(ct).ConfigureAwait(false);
                 if (packet.Buffer.Length == 0 || packet.Buffer.Length > DatagramWire.MaxDatagramBytes) continue;
+                if (hole is not null)
+                {
+                    hole.SendMedia(packet.Buffer);
+                    continue;
+                }
                 if (!budget.Wait(0)) continue;
                 var copy = packet.Buffer;
                 _ = Task.Run(async () =>

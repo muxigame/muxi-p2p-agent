@@ -62,7 +62,7 @@ public static class UdpPuncher
         IReadOnlyList<IPEndPoint> HeardFrom,
         Socket? Winner = null,
         ulong? PeerLoadRequest = null,
-        bool PeerFinished = false)
+        ulong? PeerFinished = null)
     {
         public bool Success => Peer is not null;
     }
@@ -139,7 +139,7 @@ public static class UdpPuncher
             TaskCreationOptions.RunContinuationsAsynchronously);
         // 对端已经收工、开始问压测了：它不再需要我们的 Ack，收尾宽限一律免掉。
         var peerDone = 0;
-        var peerFinished = 0;
+        var peerFinished = -1L; // what its LoadDone carried
         long peerLoadRequest = 0;
         // 已经靠 Ack 记下一对之后，对端的压测请求又指明了另一对：以后者为准。
         Tuple<IPEndPoint, Socket>? overrideWinner = null;
@@ -212,7 +212,7 @@ public static class UdpPuncher
                     // 而且就在用这一对"的证据。不接住它的话，应答方要白等满第一个请求的
                     // 耐心（600ms）才去起 QUIC 监听，对端的第一个 Initial 就被吞了。
                     case PunchProtocol.Kind.LoadDone:
-                        Interlocked.Exchange(ref peerFinished, 1);
+                        Interlocked.Exchange(ref peerFinished, (long)packet.Value.Nonce);
                         Interlocked.Exchange(ref peerDone, 1);
                         if (!success.TrySetResult((from, mine)))
                             Volatile.Write(ref overrideWinner, Tuple.Create(from, mine));
@@ -394,7 +394,7 @@ public static class UdpPuncher
         return new Outcome(
             peer, elapsed, sent, punchesHeard,
             heardFrom.Values.Select(x => x.Peer).ToList(), winner, pendingLoad,
-            Volatile.Read(ref peerFinished) != 0);
+            Volatile.Read(ref peerFinished) is >= 0 and var said ? (ulong)said : null);
     }
 
     /// <summary>发一个探路包，登记 nonce 好认回来的 Ack。发失败当没发过。</summary>

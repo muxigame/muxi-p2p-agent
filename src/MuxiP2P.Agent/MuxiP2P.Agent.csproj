@@ -11,6 +11,9 @@
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <!-- Not on macOS: a compressed build dies at start with an access violation now and then (measured with
+         .NET 9.0.23 on an arm64 Mac, macOS 27: 12 of 150 starts, uncompressed 0 of 150). -->
+    <EnableCompressionInSingleFile Condition="$(RuntimeIdentifier.StartsWith('osx'))">false</EnableCompressionInSingleFile>
     <DebugType>embedded</DebugType>
     <!-- Not CET (shadow stack) compatible: on Windows 10 before 21H1 with a CET-capable CPU (12th gen Intel
          and later) the .NET 9 runtime asserts at start (!AreShadowStacksEnabled() || UseSpecialUserModeApc()). -->
