@@ -85,11 +85,11 @@ internal static class Connect
             DatagramWire.PrepareBridge(udpBridge.Client);
             var udpPort = ((IPEndPoint)udpBridge.Client.LocalEndPoint!).Port;
             _ = RunUdpBridgeAsync(udpBridge, dg, lifetime.Token);
-            Emit("ready", ("port", port), ("udp_port", udpPort), ("udp_raw", dg.RawDatagrams), ("route", tunnel.Describe));
+            Emit("ready", ("port", port), ("udp_port", udpPort), ("udp_raw", dg.RawDatagrams), ("route", tunnel.Describe), ("local", tunnel.Ends.Local), ("peer", tunnel.Ends.Peer));
         }
         else
         {
-            Emit("ready", ("port", port), ("route", tunnel.Describe));
+            Emit("ready", ("port", port), ("route", tunnel.Describe), ("local", tunnel.Ends.Local), ("peer", tunnel.Ends.Peer));
         }
 
         var watch = Task.Run(async () =>
@@ -350,9 +350,9 @@ internal static class Connect
         links[target] = managed;
 
         if (udpPort is { } up)
-            Emit("ready", ("id", id), ("target", target), ("port", port), ("udp_port", up), ("udp_raw", udpRaw), ("route", tunnel.Describe));
+            Emit("ready", ("id", id), ("target", target), ("port", port), ("udp_port", up), ("udp_raw", udpRaw), ("route", tunnel.Describe), ("local", tunnel.Ends.Local), ("peer", tunnel.Ends.Peer));
         else
-            Emit("ready", ("id", id), ("target", target), ("port", port), ("route", tunnel.Describe));
+            Emit("ready", ("id", id), ("target", target), ("port", port), ("route", tunnel.Describe), ("local", tunnel.Ends.Local), ("peer", tunnel.Ends.Peer));
 
         var watch = Task.Run(async () =>
         {

@@ -1,3 +1,6 @@
+using System.Net;
+using System.Net.Sockets;
+
 namespace BatterMC.Protocol;
 
 /// <summary>
@@ -15,11 +18,39 @@ public interface IMuxiTunnel : IAsyncDisposable
     /// <summary>给日志和界面看的对端标识。</summary>
     string Describe { get; }
 
+    /// <summary>The two ends of the connection under the tunnel, as this machine sees them.</summary>
+    TunnelEnds Ends { get; }
+
     /// <summary>
     /// 开一条数据流。返回的流已经接通服务端那侧的 Minecraft，之后就是裸字节。
     /// 调用方负责 Dispose，底层连接随之释放。
     /// </summary>
     Task<Stream> OpenStreamAsync(CancellationToken ct);
+}
+
+/// <summary>The address and port on this machine a tunnel runs over, and the peer's.</summary>
+public readonly record struct TunnelEnds(IPEndPoint Local, IPEndPoint Peer)
+{
+    /// <summary>The ends of a tunnel over a UDP port of this machine: the address is the one the system sends to that peer from.</summary>
+    public static TunnelEnds Over(int localPort, IPEndPoint peer)
+    {
+        peer = Plain(peer);
+        try
+        {
+            using var probe = new Socket(peer.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+            probe.Connect(peer);  // sends nothing
+            return new(new(((IPEndPoint)probe.LocalEndPoint!).Address, localPort), peer);
+        }
+        catch (SocketException)
+        {
+            return new(new(peer.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any, localPort), peer);
+        }
+    }
+
+    public static TunnelEnds Of(Socket socket, IPEndPoint peer) => new(Plain((IPEndPoint)socket.LocalEndPoint!), Plain(peer));
+
+    private static IPEndPoint Plain(IPEndPoint end) =>
+        end.Address.IsIPv4MappedToIPv6 ? new(end.Address.MapToIPv4(), end.Port) : end;
 }
 
 /// <summary>

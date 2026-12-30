@@ -34,6 +34,8 @@ public sealed class TunnelClient : IMuxiTunnel
 
     public string Describe => $"TCP 隧道 {Endpoint} 会话 {Session:x16}";
 
+    public TunnelEnds Ends { get; }
+
     private TunnelClient(TcpClient control, NetworkStream stream, byte[] secret,
         IPEndPoint endpoint, ulong session)
     {
@@ -42,6 +44,7 @@ public sealed class TunnelClient : IMuxiTunnel
         _secret = secret;
         Endpoint = endpoint;
         Session = session;
+        Ends = TunnelEnds.Of(control.Client, endpoint);
         _heartbeat = HeartbeatAsync(_lifetime.Token);
     }
 

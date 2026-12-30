@@ -31,7 +31,6 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
     private const int DiscoveryRounds = 6;
 
     private readonly QuicConnection _connection;
-    private readonly IPEndPoint _peer;
     private readonly SharedHole? _hole;
     private readonly SemaphoreSlim _datagramBudget = new(64, 64);
 
@@ -48,15 +47,16 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
     /// </summary>
     private volatile Exception? _fault;
 
-    private P2PTunnel(QuicConnection connection, IPEndPoint peer, SharedHole? hole = null)
+    private P2PTunnel(QuicConnection connection, TunnelEnds ends, SharedHole? hole = null)
     {
         _connection = connection;
-        _peer = peer;
+        Ends = ends;
         _hole = hole;
     }
 
     public bool IsAlive => _fault is null && _connection.RemoteEndPoint is not null;
-    public string Describe => $"P2P 直连 {_peer}";
+    public string Describe => $"P2P 直连 {Ends.Peer}";
+    public TunnelEnds Ends { get; }
     public bool SupportsDatagrams => IsAlive;
     public bool RawDatagrams => _hole is not null;
 
@@ -482,7 +482,7 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
         }
         timing.Mark("QUIC握手");
         Log.Info($"P2P(UDP/QUIC) 隧道已建立 {peer}，本地端口 {livePort}，{DescribeMtu(connection)}");
-        return new P2PTunnel(connection, peer);
+        return new P2PTunnel(connection, TunnelEnds.Over(livePort, peer));
     }
 
     /// <summary>Both ends keep the punched socket: QUIC goes through it over loopback, media next to it.</summary>
@@ -497,7 +497,7 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
                 new IPEndPoint(IPAddress.Loopback, 0), hole.Entrance, SharedHole.QuicMtu, ct).ConfigureAwait(false);
             timing.Mark("QUIC握手");
             Log.Info($"P2P(UDP/QUIC) tunnel to {peer} through a shared hole, {DescribeMtu(connection)}; {hole.Describe()}");
-            return new P2PTunnel(connection, peer, hole);
+            return new P2PTunnel(connection, TunnelEnds.Over(((IPEndPoint)live.LocalEndPoint!).Port, peer), hole);
         }
         catch
         {
@@ -647,7 +647,7 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
         var socket = outcome.Socket!;
         var mux = new MuxConnection(new NetworkStream(socket, ownsSocket: true), initiator: true);
         Log.Info($"P2P(TCP) 隧道已建立 {outcome.Peer}，本地端口 {localPort}");
-        return new MuxTunnel(mux, outcome.Peer!, "TCP");
+        return new MuxTunnel(mux, TunnelEnds.Of(socket, outcome.Peer!), "TCP");
     }
 
     /// <summary>
@@ -861,10 +861,10 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
         catch { }
         if (_hole is not null)
         {
-            Log.Info($"shared hole to {_peer}: {_hole.Describe()}");
+            Log.Info($"shared hole to {Ends.Peer}: {_hole.Describe()}");
             await Task.Delay(SharedHole.Farewell).ConfigureAwait(false);
             _hole.Dispose();
         }
-        Log.Info($"P2P 隧道 {_peer} 已关闭");
+        Log.Info($"P2P 隧道 {Ends.Peer} 已关闭");
     }
 }
