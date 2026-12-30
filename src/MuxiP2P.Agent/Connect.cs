@@ -123,12 +123,13 @@ internal static class Connect
     }
 
     /// <summary>
-    /// Single-process multiplexed connector daemon (<c>muxi-p2p-agent connect-daemon</c>).
+    /// Everything one device needs in one process (<c>muxi-p2p-agent connect-daemon</c>): the tunnels
+    /// it opens to other devices, however many, and the serving half other devices reach it through.
     ///
-    /// Manages all target P2P tunnels inside one .NET process (~35 MB total instead of ~40 MB per
-    /// target device). Speaks NDJSON commands on stdin (<c>open</c>, <c>close</c>, <c>stats</c>)
-    /// and NDJSON events on stdout (<c>daemon-ready</c>, <c>progress</c>, <c>ready</c>,
-    /// <c>error</c>, <c>lost</c>, <c>stats</c>). Exits cleanly when stdin closes.
+    /// Speaks NDJSON commands on stdin (<c>open</c>, <c>close</c>, <c>serve</c>, <c>unserve</c>,
+    /// <c>stats</c>) and NDJSON events on stdout (<c>daemon-ready</c>, <c>progress</c>, <c>ready</c>,
+    /// <c>error</c>, <c>lost</c>; <c>serving</c>, <c>serve-log</c>, <c>serve-ended</c>; <c>stats</c>).
+    /// Exits cleanly when stdin closes.
     /// </summary>
     public static async Task<int> RunDaemonAsync(string[] args)
     {
@@ -141,13 +142,15 @@ internal static class Connect
         Egress.Log = message =>
         {
             Log.Info(message);
-            Emit("progress", ("text", message));
+            Program.Log(message);
         };
+        Program.Output = line => Emit("serve-log", ("text", line));
 
         using var lifetime = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; lifetime.Cancel(); };
 
         var links = new ConcurrentDictionary<string, ManagedLink>(StringComparer.Ordinal);
+        var serving = new Serving();
         Emit("daemon-ready", ("pid", Environment.ProcessId));
 
         try
@@ -157,7 +160,7 @@ internal static class Connect
                 var line = await Console.In.ReadLineAsync(lifetime.Token).ConfigureAwait(false);
                 if (line is null) break;
                 if (string.IsNullOrWhiteSpace(line)) continue;
-                HandleDaemonCommand(line, links, lifetime.Token);
+                HandleDaemonCommand(line, links, serving, lifetime.Token);
             }
         }
         catch (OperationCanceledException) { }
@@ -168,6 +171,56 @@ internal static class Connect
             kv.Value.Dispose();
         links.Clear();
         return 0;
+    }
+
+    /// <summary>The serving half inside the daemon: one at a time. Used from the command loop only.</summary>
+    private sealed class Serving
+    {
+        private CancellationTokenSource? _stop;
+        private Task _task = Task.CompletedTask;
+
+        public void Stop()
+        {
+            _stop?.Cancel();
+            _stop = null;
+        }
+
+        public void Start(string id, Program.ServeOptions options, CancellationToken daemonCt)
+        {
+            Stop();
+            var previous = _task;  // it holds the port until it has ended
+            var stop = _stop = CancellationTokenSource.CreateLinkedTokenSource(daemonCt);
+            _task = Task.Run(async () =>
+            {
+                await previous.ConfigureAwait(false);
+                try
+                {
+                    await Program.ServeAsync(options, port => Emit("serving", ("id", id), ("port", port)), stop.Token)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception error)
+                {
+                    if (!stop.IsCancellationRequested) Emit("serve-ended", ("id", id), ("error", error.Message));
+                }
+            });
+        }
+    }
+
+    /// <summary>A <c>serve</c> command's settings; null when something it cannot do without is missing.</summary>
+    private static Program.ServeOptions? ServeOptionsFrom(JsonElement root)
+    {
+        string? Text(string name) => root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        if (!IPEndPoint.TryParse(Text("target") ?? "", out var target) || target.Port == 0
+            || Text("token") is not { Length: > 0 } token || Text("control_plane") is not { Length: > 0 } controlPlane)
+            return null;
+        return new Program.ServeOptions(
+            root.TryGetProperty("port", out var p) && p.TryGetInt32(out var port) ? port : 0,
+            target.Address.ToString(), target.Port,
+            IPEndPoint.TryParse(Text("udp_target") ?? "", out var udp) && udp.Port != 0 ? udp : null,
+            token, controlPlane, Text("server_id") ?? "default", Text("reflector") ?? "")
+        {
+            Listen = IPAddress.TryParse(Text("listen") ?? "", out var listen) ? listen : null,
+        };
     }
 
     private sealed class ManagedLink(IMuxiTunnel tunnel, TcpListener listener, UdpClient? udp, CancellationTokenSource cts) : IDisposable
@@ -188,7 +241,7 @@ internal static class Connect
     }
 
     private static void HandleDaemonCommand(
-        string line, ConcurrentDictionary<string, ManagedLink> links, CancellationToken daemonCt)
+        string line, ConcurrentDictionary<string, ManagedLink> links, Serving serving, CancellationToken daemonCt)
     {
         string? cmd = null, id = null, target = null, controlPlane = null, reflector = null;
         var noPunch = false;
@@ -199,6 +252,12 @@ internal static class Connect
             var root = doc.RootElement;
             cmd = root.TryGetProperty("cmd", out var c) ? c.GetString() : null;
             id = root.TryGetProperty("id", out var i) ? i.GetString() : null;
+            if (cmd == "serve")
+            {
+                if (ServeOptionsFrom(root) is { } options) serving.Start(id ?? "", options, daemonCt);
+                else Emit("serve-ended", ("id", id), ("error", "serve needs target, token and control_plane"));
+                return;
+            }
             target = root.TryGetProperty("target", out var t) ? t.GetString() : null;
             controlPlane = root.TryGetProperty("control_plane", out var cp) ? cp.GetString() : null;
             reflector = root.TryGetProperty("reflector", out var rf) ? rf.GetString() : "";
@@ -218,6 +277,11 @@ internal static class Connect
             return;
         }
 
+        if (cmd == "unserve")
+        {
+            serving.Stop();
+            return;
+        }
         if (cmd == "close" && !string.IsNullOrWhiteSpace(target))
         {
             if (links.TryRemove(target, out var existing))

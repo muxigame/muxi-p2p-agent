@@ -155,6 +155,18 @@ internal sealed class PunchService
 
     public async Task RunAsync(CancellationToken ct)
     {
+        try { await LoopAsync(ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        finally
+        {
+            // the process may go on without us (Connect.cs, `unserve`): leave no socket behind
+            _socket?.Close();
+            _spare?.Socket.Close();
+        }
+    }
+
+    private async Task LoopAsync(CancellationToken ct)
+    {
         if (TcpPunchEnabled) _ = RefreshTcpLoopAsync(ct);
         else Program.Log("TCP 打洞默认关闭（MUXI_TCP_PUNCH=1 可开），只做 UDP 打洞");
         while (!ct.IsCancellationRequested)
@@ -782,11 +794,13 @@ internal sealed class PunchService
             if (hole is not null)
             {
                 var target = _udpTarget!.Serialize();
-                hole.OnMedia = packet =>
+                // both from one port: the sender of the video knows which peer the state is about
+                PacketSink toTarget = packet =>
                 {
                     try { udpBridge.Client.SendTo(packet, SocketFlags.None, target); }
                     catch (Exception error) when (error is SocketException or ObjectDisposedException) { }
                 };
+                (hole.OnMedia, hole.OnState) = (toTarget, toTarget);
             }
             _ = SendUdpRepliesAsync(udpBridge, connection, hole, dgCts.Token);
         }
@@ -805,7 +819,7 @@ internal sealed class PunchService
         finally
         {
             dgCts.Cancel();
-            if (hole is not null) hole.OnMedia = null;
+            if (hole is not null) (hole.OnMedia, hole.OnState) = (null, null);
         }
     }
 

@@ -55,7 +55,7 @@ internal sealed class ControlPlane
 
     public async Task RunAsync(CancellationToken ct)
     {
-        _ = MapPortLoopAsync(ct);
+        if (Environment.GetEnvironmentVariable("MUXI_NO_PORT_MAP") != "1") _ = MapPortLoopAsync(ct);
         while (!ct.IsCancellationRequested)
         {
             try

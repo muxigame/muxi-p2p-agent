@@ -5,6 +5,9 @@ namespace BatterMC.Protocol;
 /// <summary>A packet handed on by the hole; valid only during the call.</summary>
 public delegate void PacketSink(ReadOnlySpan<byte> packet);
 
+/// <summary>A packet out of the code, and whose it is; valid only during the call.</summary>
+public delegate void DecodedSink(ReadOnlySpan<byte> packet, bool media);
+
 /// <summary>
 /// Sliding-window erasure code (random linear code over GF(256), the idea of RFC 8681).
 ///
@@ -21,8 +24,22 @@ public static class WindowCode
     /// <summary>Largest packet that can be protected.</summary>
     public const int MaxPacket = 1220;
 
-    /// <summary>What is combined: two bytes of length, then the packet (shorter ones count as zero-filled).</summary>
+    /// <summary>
+    /// What is combined: two bytes of length, then the packet (shorter ones count as zero-filled). The
+    /// length's top bit says whose packet it is, so that a restored one finds its way too.
+    /// </summary>
     public const int MaxSymbol = MaxPacket + 2;
+
+    private const int MediaBit = 0x8000;
+
+    internal static void WritePrefix(Span<byte> symbol, int length, bool media) =>
+        BinaryPrimitives.WriteUInt16BigEndian(symbol, (ushort)(length | (media ? MediaBit : 0)));
+
+    internal static (int Length, bool Media) ReadPrefix(ReadOnlySpan<byte> symbol)
+    {
+        var prefix = BinaryPrimitives.ReadUInt16BigEndian(symbol);
+        return (prefix & ~MediaBit, (prefix & MediaBit) != 0);
+    }
 
     /// <summary>The factor (1..255) of packet <paramref name="seq"/> in repair <paramref name="id"/>; both ends compute it.</summary>
     public static byte Factor(uint id, uint seq)
@@ -51,12 +68,12 @@ public sealed class WindowEncoder
         _store.AsSpan((int)(seq % WindowCode.Span) * WindowCode.MaxSymbol, WindowCode.MaxSymbol);
 
     /// <summary>Remember a packet that is being sent; returns its number.</summary>
-    public uint Add(ReadOnlySpan<byte> packet, double now)
+    public uint Add(ReadOnlySpan<byte> packet, double now, bool media = false)
     {
         if (packet.Length > WindowCode.MaxPacket) throw new ArgumentException("packet too large", nameof(packet));
         var seq = Next++;
         var symbol = Symbol(seq);
-        BinaryPrimitives.WriteUInt16BigEndian(symbol, (ushort)packet.Length);
+        WindowCode.WritePrefix(symbol, packet.Length, media);
         packet.CopyTo(symbol[2..]);
         _length[seq % WindowCode.Span] = packet.Length + 2;
         _sent[seq % WindowCode.Span] = now;
@@ -92,7 +109,7 @@ public sealed class WindowEncoder
 /// repairs suffice (so a restored packet comes late, never the ones after it). Keeps the repairs
 /// that still contain missing packets as a reduced linear system.
 /// </summary>
-public sealed class WindowDecoder(PacketSink deliver)
+public sealed class WindowDecoder(DecodedSink deliver)
 {
     /// <summary>Known packets kept to be subtracted from later repairs.</summary>
     private const int History = 512;
@@ -148,13 +165,19 @@ public sealed class WindowDecoder(PacketSink deliver)
     private void Arrived(uint seq, double now)
     {
         _at[seq % History] = now;
-        if ((int)(seq - _next) < 0) deliver(Symbol(seq)[2..]);
+        if ((int)(seq - _next) < 0) Deliver(seq);
         else if (seq == _next) HandOn();
     }
 
     private void HandOn()
     {
-        for (; _next != _end && Known(_next); _next++) deliver(Symbol(_next)[2..]);
+        for (; _next != _end && Known(_next); _next++) Deliver(_next);
+    }
+
+    private void Deliver(uint seq)
+    {
+        var symbol = Symbol(seq);
+        deliver(symbol[2..], WindowCode.ReadPrefix(symbol).Media);
     }
 
     /// <summary>Packets restored from repairs, and packets lost for good.</summary>
@@ -168,7 +191,7 @@ public sealed class WindowDecoder(PacketSink deliver)
 
     private Span<byte> Symbol(uint seq) => _store.AsSpan((int)(seq % History) * WindowCode.MaxSymbol, _length[seq % History]);
 
-    public void OnSource(uint seq, ReadOnlySpan<byte> packet, double now)
+    public void OnSource(uint seq, ReadOnlySpan<byte> packet, double now, bool media = false)
     {
         if (packet.Length is 0 or > WindowCode.MaxPacket) return;
         var ahead = (int)(seq - _end);
@@ -179,7 +202,7 @@ public sealed class WindowDecoder(PacketSink deliver)
         _seq[slot] = seq;
         _length[slot] = packet.Length + 2;
         var symbol = Symbol(seq);
-        BinaryPrimitives.WriteUInt16BigEndian(symbol, (ushort)packet.Length);
+        WindowCode.WritePrefix(symbol, packet.Length, media);
         packet.CopyTo(symbol[2..]);
         // given up already, and now it came after all
         if ((int)(seq - _low) < 0) Gone--;
@@ -277,7 +300,7 @@ public sealed class WindowDecoder(PacketSink deliver)
             if (row.Factors.AsSpan().Count((byte)0) != 255) continue;
             Release(i);
             _spare.Push(row);
-            var length = BinaryPrimitives.ReadUInt16BigEndian(row.Data);
+            var length = WindowCode.ReadPrefix(row.Data).Length;
             if (length is 0 or > WindowCode.MaxPacket) continue; // damaged on the way
             var seq = _low + (byte)(row.Pivot - (byte)_low);
             var slot = seq % History;
@@ -329,7 +352,7 @@ public sealed class WindowDecoder(PacketSink deliver)
     private void Settle()
     {
         for (; (int)(_low - _next) > 0; _next++)
-            if (Known(_next)) deliver(Symbol(_next)[2..]);
+            if (Known(_next)) Deliver(_next);
         HandOn();
     }
 }

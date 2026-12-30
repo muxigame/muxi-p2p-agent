@@ -45,11 +45,47 @@ internal static class Program
         var udpTargetRaw = Value(args, "--udp-target") ?? Environment.GetEnvironmentVariable("MUXI_UDP_TARGET");
         if (!string.IsNullOrWhiteSpace(udpTargetRaw) && IPEndPoint.TryParse(udpTargetRaw.Trim(), out var parsedUdp))
             udpTarget = parsedUdp;
-        var sessions = new SessionTable();
+        using var lifetime = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; lifetime.Cancel(); };
+        await ServeAsync(new ServeOptions(
+            listenPort, targetHost, targetPort, udpTarget, token,
+            Value(args, "--control-plane") ?? Environment.GetEnvironmentVariable("MUXI_CONTROL_PLANE"),
+            Value(args, "--server-id") ?? "default",
+            Value(args, "--reflector") ?? Environment.GetEnvironmentVariable("MUXI_REFLECTOR") ?? ""),
+            null, lifetime.Token).ConfigureAwait(false);
+        Log("已停止");
+        return 0;
+    }
 
+    /// <summary>What the serving half needs; from the command line, or a <c>serve</c> command (Connect.cs).</summary>
+    internal sealed record ServeOptions(
+        int Port, string TargetHost, int TargetPort, IPEndPoint? UdpTarget, string Token,
+        string? ControlPlane, string ServerId, string Reflector)
+    {
+        /// <summary>null: every address, IPv6 and IPv4 (what a device needs to be reachable).</summary>
+        public IPAddress? Listen { get; init; }
+    }
+
+    private static TcpListener Listener(IPAddress? address, int port)
+    {
+        if (address is not null) return new TcpListener(address, port);
         // 双栈监听：IPv6 直连和 IPv4 中继回来的流量都落在同一个端口上。
-        var listener = new TcpListener(IPAddress.IPv6Any, listenPort);
+        var listener = new TcpListener(IPAddress.IPv6Any, port);
         listener.Server.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.IPv6Only, false);
+        return listener;
+    }
+
+    /// <summary>
+    /// The serving half: registers with the control plane, answers hole punching and carries what
+    /// comes in to the local target, until <paramref name="stop"/>. Everything it started ends with
+    /// it, so one process can serve again with other settings. <paramref name="ready"/> gets the port.
+    /// </summary>
+    internal static async Task ServeAsync(ServeOptions options, Action<int>? ready, CancellationToken stop)
+    {
+        var (listenPort, targetHost, targetPort, udpTarget, token, controlPlane, serverId, reflector) = options;
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        var sessions = new SessionTable();
+        var listener = Listener(options.Listen, listenPort);
         try
         {
             listener.Start(128);
@@ -58,28 +94,21 @@ internal static class Program
         {
             // Another agent (or anything) holds the preferred port: take any, and report that one.
             Log($"端口 {listenPort} 已被占用，改用系统分配的端口");
-            listener = new TcpListener(IPAddress.IPv6Any, 0);
-            listener.Server.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.IPv6Only, false);
+            listener = Listener(options.Listen, 0);
             listener.Start(128);
         }
         listenPort = ((IPEndPoint)listener.LocalEndpoint).Port;
 
-        Log($"隧道服务端已监听 [::]:{listenPort}（双栈）");
+        Log($"隧道服务端已监听 {listener.LocalEndpoint}" + (options.Listen is null ? "（双栈）" : ""));
         Log($"本地目标 {targetHost}:{targetPort}");
         Log($"心跳 {TunnelProtocol.HeartbeatInterval.TotalSeconds:0}s，判死 {TunnelProtocol.HeartbeatTimeout.TotalSeconds:0}s");
 
-        using var lifetime = new CancellationTokenSource();
-        Console.CancelKeyPress += (_, e) => { e.Cancel = true; lifetime.Cancel(); };
+        ready?.Invoke(listenPort);
 
         // 控制面可选：没配就退化成"客户端必须知道固定地址"，配了才能应对地址轮换。
-        var controlPlane = Value(args, "--control-plane")
-                           ?? Environment.GetEnvironmentVariable("MUXI_CONTROL_PLANE");
         if (!string.IsNullOrWhiteSpace(controlPlane))
         {
-            var serverId = Value(args, "--server-id") ?? "default";
             // 反射器（MUXI-REFLECT/1）由部署方提供，没有内置默认地址：不配就只有隧道和中转。
-            var reflector = Value(args, "--reflector")
-                            ?? Environment.GetEnvironmentVariable("MUXI_REFLECTOR") ?? "";
             Log($"控制面 {controlPlane}（serverId={serverId}），每 30s 上报一次");
 
             // 打洞服务先起来：它探到的出口候选要随 register 一起上报，客户端才知道
@@ -142,10 +171,12 @@ internal static class Program
                 _ = HandleAsync(client, token, sessions, targetHost, targetPort, lifetime.Token);
             }
         }
-        catch (OperationCanceledException) { }
-        listener.Stop();
-        Log("已停止");
-        return 0;
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        finally
+        {
+            lifetime.Cancel();
+            listener.Stop();
+        }
     }
 
     private static async Task HandleAsync(
@@ -339,10 +370,13 @@ internal static class Program
         return index >= 0 && index + 1 < args.Length ? args[index + 1] : null;
     }
 
+    /// <summary>Where <see cref="Log"/> shows its lines; the daemon's stdout carries JSON events only.</summary>
+    internal static Action<string> Output { get; set; } = Console.WriteLine;
+
     internal static void Log(string message)
     {
         var line = $"[{DateTime.Now:HH:mm:ss.fff}] {message}";
-        Console.WriteLine(line);
+        Output(line);
         AgentLog.Write(line);
     }
 }

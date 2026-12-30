@@ -8,7 +8,7 @@ namespace BatterMC.Protocol;
 /// <summary>
 /// A punched UDP hole that stays ours: the socket that made it is never closed, and everything goes
 /// through it together — QUIC (which talks to this class over loopback instead of owning the port)
-/// and media packets as plain UDP. See <see cref="HoleEngine"/> for what happens to them.
+/// and media packets, which skip QUIC. See <see cref="HoleEngine"/> for what happens to them.
 ///
 /// Before, QUIC took the port over, so nothing else could use the hole, and a path with 8 % loss
 /// left QUIC with under 1 Mbps because it takes every loss for congestion.
@@ -44,6 +44,15 @@ public sealed class SharedHole : IDisposable
 
     /// <summary>Media packets from the peer; called on the receiving thread, must return at once.</summary>
     public PacketSink? OnMedia { get; set; }
+
+    /// <summary>
+    /// For whoever sends media here: what the hole knows about the path, as one JSON object, after every
+    /// report while media is being sent. The sender has no other way to tell loss the code repairs from a
+    /// full path. Called on the receiving thread, must return at once.
+    /// </summary>
+    public PacketSink? OnState { get; set; }
+
+    private double _mediaAt = double.NegativeInfinity;
 
     /// <summary>Switched off with MUXI_SHARED_HOLE=0.</summary>
     public static bool Enabled => Environment.GetEnvironmentVariable("MUXI_SHARED_HOLE") != "0";
@@ -154,7 +163,8 @@ public sealed class SharedHole : IDisposable
         lock (_gate)
         {
             if (_closed) return;
-            _engine.SendMedia(packet, Now);
+            _mediaAt = Now;
+            _engine.SendMedia(packet, _mediaAt);
             Arm();
         }
     }
@@ -169,8 +179,18 @@ public sealed class SharedHole : IDisposable
             if (kind == HoleEngine.Kind.None) return;
             if (kind == HoleEngine.Kind.Probe) Send(_engine.BuildProbe(true, nonce, now), from);
             else if (!from.Equals(_peer)) Moved(kind, newest, nonce, from, now);
+            if (kind == HoleEngine.Kind.Report && now - _mediaAt < 1) OnState?.Invoke(State(now));
             Arm();
         }
+    }
+
+    /// <summary>room: bits per second for media, 0 while the path shows no limit; coded: the peer repairs it.</summary>
+    private byte[] State(double now)
+    {
+        var room = _engine.MediaRoom(now);
+        var bits = double.IsPositiveInfinity(room) ? 0 : (long)(room * 8);
+        return System.Text.Encoding.ASCII.GetBytes(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"{{\"hole\":{{\"coded\":{(_engine.MediaCoded ? "true" : "false")},\"room\":{bits},\"queue_ms\":{_engine.Rate.Queue * 1000:0.0},\"loss\":{_engine.Rate.Loss:0.0000}}}}}"));
     }
 
     /// <summary>

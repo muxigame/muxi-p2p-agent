@@ -9,16 +9,18 @@ namespace BatterMC.Protocol;
 /// in packets and the time (seconds, monotonic) and gets packets back through the sinks. Not
 /// thread safe.
 ///
-/// Two kinds of traffic share the hole. QUIC's own packets go under the sliding-window code, so a
-/// lossy path looks clean to it. Media packets go as they are: they carry their own repair data,
-/// and a late picture is worth nothing. One pacer serves both once the path turns out to be full.
+/// Two kinds of traffic share the hole: QUIC's own packets and media packets. Both go under one
+/// sliding-window code, so a lossy path looks clean to either, and any repair helps whichever lost
+/// something. One pacer serves both once the path turns out to be full, and this is the only place
+/// that decides what the path carries: <see cref="MediaRoom"/> tells the sender of the media.
 ///
 /// <code>
 /// [type 1][number 4][clock 4][tag 8] then
 ///   Source   [seq 4][QUIC packet]
 ///   Repair   [first seq 4][count 1][combination]
-///   Media    [packet]
-///   Report   HoleReport
+///   Media    [packet]                 not in the code: to a peer that does not know MediaSource
+///   MediaSource  [seq 4][media packet]
+///   Report   HoleReport [features 4]
 ///   Probe, ProbeReply  [nonce 8]
 /// </code>
 /// The first byte has bit 0x40 clear, which neither QUIC packets nor punch packets do.
@@ -27,10 +29,13 @@ namespace BatterMC.Protocol;
 /// </summary>
 public sealed class HoleEngine
 {
-    public enum Kind : byte { None = 0, Source = 0x91, Repair = 0x92, Media = 0x93, Report = 0x94, Probe = 0x95, ProbeReply = 0x96 }
+    public enum Kind : byte { None = 0, Source = 0x91, Repair = 0x92, Media = 0x93, Report = 0x94, Probe = 0x95, ProbeReply = 0x96, MediaSource = 0x97 }
 
     public const int HeaderSize = 17;
-    public const int MaxMedia = 1230;
+    public const int MaxMedia = WindowCode.MaxPacket;
+
+    /// <summary>In a report: this end understands MediaSource. An older one neither says so nor reads it.</summary>
+    private const uint CodesMedia = 1;
 
     /// <summary>Largest datagram: 1244 bytes with a full repair, below what every known path carries.</summary>
     public const int MaxDatagram = 1280;
@@ -42,7 +47,8 @@ public sealed class HoleEngine
     private const int FlushMax = 8;
     private const double Burst = 0.010;
     private const double PatienceMax = 0.030;
-    private const double QuicWaitMin = 0.020, QuicWaitMax = 0.080, MediaWait = 0.100;
+    private const double QuicWaitMin = 0.020, QuicWaitMax = 0.080;
+    private const double MediaWait = 0.250;         // a key frame takes that long; its sender keeps to MediaRoom
 
     private readonly byte[] _txKey, _rxKey;
     private readonly PacketSink _wire, _quic, _media;
@@ -66,6 +72,8 @@ public sealed class HoleEngine
         public long Dropped;
     }
     private readonly Flow _quicFlow = new(1), _mediaFlow = new(2);
+    private double _quicBytes, _quicAt = double.NegativeInfinity;  // QUIC's bytes, fading over LoadTime
+    private const double LoadTime = 0.5;
     private double _virtual, _free, _dropped = double.NegativeInfinity;
 
     // receiving
@@ -77,6 +85,26 @@ public sealed class HoleEngine
     private int _unreported;
 
     public HoleRate Rate { get; } = new();
+
+    /// <summary>The peer takes media out of the code: until it says so (its first report) media goes as it is.</summary>
+    public bool MediaCoded { get; private set; }
+
+    /// <summary>
+    /// Bytes per second of media packets the hole carries now, next to what QUIC uses and with the repairs
+    /// paid for; <see cref="HoleRate.Unlimited"/> while the path shows no limit. QUIC is served first but
+    /// cannot push media below its share.
+    /// </summary>
+    public double MediaRoom(double now)
+    {
+        if (double.IsPositiveInfinity(Rate.Limit)) return HoleRate.Unlimited;
+        var cost = 1.05 * (1 + Rate.RepairShare);
+        var quic = QuicBytes(now) / LoadTime * cost;
+        var share = _mediaFlow.Weight / (_mediaFlow.Weight + _quicFlow.Weight);
+        return Math.Max(share * Rate.Limit, Rate.Limit - quic) / cost;
+    }
+
+    private double QuicBytes(double now) => _quicBytes * Math.Exp(-Math.Max(0, now - _quicAt) / LoadTime);
+
     public long QuicDropped => _quicFlow.Dropped;
     public long MediaDropped => _mediaFlow.Dropped;
     public long Restored => _decoder.Restored;
@@ -88,7 +116,7 @@ public sealed class HoleEngine
     public HoleEngine(byte[] txKey, byte[] rxKey, PacketSink wire, PacketSink quic, PacketSink media)
     {
         (_txKey, _rxKey, _wire, _quic, _media) = (txKey, rxKey, wire, quic, media);
-        _decoder = new WindowDecoder(packet => _quic(packet));
+        _decoder = new WindowDecoder((packet, isMedia) => (isMedia ? _media : _quic)(packet));
     }
 
     /// <summary>Keys for one punched session; the connecting side is the initiator.</summary>
@@ -107,7 +135,7 @@ public sealed class HoleEngine
 
     /// <summary>Could this datagram be one of ours? (Punch packets and plain QUIC are not.)</summary>
     public static bool Resembles(ReadOnlySpan<byte> datagram) =>
-        datagram.Length > HeaderSize && datagram[0] is >= (byte)Kind.Source and <= (byte)Kind.ProbeReply;
+        datagram.Length > HeaderSize && datagram[0] is >= (byte)Kind.Source and <= (byte)Kind.MediaSource;
 
     // ---- sending
 
@@ -185,16 +213,18 @@ public sealed class HoleEngine
     private void Emit(Flow flow, ReadOnlySpan<byte> packet, double now)
     {
         var body = _out.AsSpan(HeaderSize);
-        if (flow == _mediaFlow)
+        var media = flow == _mediaFlow;
+        if (media && !MediaCoded)
         {
             packet.CopyTo(body);
             Transmit(Kind.Media, packet.Length, now);
             return;
         }
-        var seq = _encoder.Add(packet, now);
+        if (!media) (_quicBytes, _quicAt) = (QuicBytes(now) + packet.Length, now);
+        var seq = _encoder.Add(packet, now, media);
         BinaryPrimitives.WriteUInt32BigEndian(body, seq);
         packet.CopyTo(body[4..]);
-        Transmit(Kind.Source, 4 + packet.Length, now);
+        Transmit(media ? Kind.MediaSource : Kind.Source, 4 + packet.Length, now);
         _batch = now - _lastSource < FlushAfter ? _batch + 1 : 1;
         _lastSource = now;
         _flushed = 0;
@@ -281,15 +311,15 @@ public sealed class HoleEngine
         if (!_delayKnown || (int)(delay - _delay) < 0) (_delay, _delayKnown) = (delay, true);
         if (newest) (_echo, _echoAt) = (clock, now);
         // reports alone are not answered, or two idle ends would keep each other busy
-        if (kind is Kind.Source or Kind.Repair or Kind.Media) _unreported++;
+        if (kind is Kind.Source or Kind.Repair or Kind.Media or Kind.MediaSource) _unreported++;
 
         // waiting for a missing packet only makes sense while repairs come
         if (kind == Kind.Repair) _repaired = now;
         _decoder.Patience = now - _repaired < 1 ? Math.Clamp(Rate.Rtt / 8, 0.002, PatienceMax) : 0;
         switch (kind)
         {
-            case Kind.Source when body.Length > 4:
-                _decoder.OnSource(BinaryPrimitives.ReadUInt32BigEndian(body), body[4..], now);
+            case Kind.Source or Kind.MediaSource when body.Length > 4:
+                _decoder.OnSource(BinaryPrimitives.ReadUInt32BigEndian(body), body[4..], now, kind == Kind.MediaSource);
                 break;
             case Kind.Repair when body.Length > 5:
                 _decoder.OnRepair(number, BinaryPrimitives.ReadUInt32BigEndian(body), body[4], body[5..], now);
@@ -331,6 +361,7 @@ public sealed class HoleEngine
         uint At(ReadOnlySpan<byte> from, int index) => BinaryPrimitives.ReadUInt32BigEndian(from[(index * 4)..]);
         var report = new HoleReport(clock, At(body, 0) + 1, At(body, 1), At(body, 2), At(body, 3), At(body, 4), At(body, 5),
             At(body, 6), At(body, 7));
+        MediaCoded = body.Length >= 36 && (At(body, 8) & CodesMedia) != 0;
         Rate.On(report, now, now - (Clock(now) - report.Echo) / 10000.0, _encoder.Next);
         Pump(now);
     }
@@ -341,7 +372,7 @@ public sealed class HoleEngine
     {
         var body = _out.AsSpan(HeaderSize);
         ReadOnlySpan<uint> fields =
-            [_highest, _received, _bytes, _echo, (uint)((now - _echoAt) * 10000), _delay, (uint)_decoder.Restored, (uint)_decoder.Gone];
+            [_highest, _received, _bytes, _echo, (uint)((now - _echoAt) * 10000), _delay, (uint)_decoder.Restored, (uint)_decoder.Gone, CodesMedia];
         for (var i = 0; i < fields.Length; i++) BinaryPrimitives.WriteUInt32BigEndian(body[(i * 4)..], fields[i]);
         _lastReport = now;
         _unreported = 0;

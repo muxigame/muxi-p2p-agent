@@ -56,6 +56,9 @@ public static class QuicTunnel
         Justification = "仅用于诊断输出，失败时降级为 null")]
     [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075",
         Justification = "仅用于诊断输出，失败时降级为 null")]
+    [System.Diagnostics.CodeAnalysis.DynamicDependency(
+        System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.NonPublicProperties,
+        "System.Net.Quic.MsQuicApi", "System.Net.Quic")]
     private static string? Reflect(string name)
     {
         try
