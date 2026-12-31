@@ -87,6 +87,8 @@ internal static class SelfTest
             if (!ok) return Report(false, step, $"echo mismatch ({got} bytes)", clock);
             step = "window code";
             if (WindowProblem() is { } wrong) return Report(false, step, wrong, clock);
+            step = "local targets";
+            if (await TargetsProblemAsync(timeout.Token).ConfigureAwait(false) is { } astray) return Report(false, step, astray, clock);
             step = "shared hole";
             if (await HoleProblemAsync(certificate, timeout.Token).ConfigureAwait(false) is { } broken)
                 return Report(false, step, broken, clock);
@@ -96,6 +98,45 @@ internal static class SelfTest
         {
             return Report(false, step, $"{error.GetType().Name}: {error.Message} [{QuicTunnel.DescribeSupport()}]", clock);
         }
+    }
+
+    /// <summary>A stream goes to the process its service has, whole, however it was cut on the way; a media packet
+    /// to the process that sent for its session last.</summary>
+    private static async Task<string?> TargetsProblemAsync(CancellationToken ct)
+    {
+        var desktop = new IPEndPoint(IPAddress.Loopback, 5002);
+        var targets = new LocalTargets("127.0.0.1", 5001).With([], [new("desktop", desktop)]);
+        (string Line, int Port)[] cases = [
+            ("ANX-REMOTE/2 {\"service\": \"desktop\", \"ticket\": \"t\"}\nafter", 5002),
+            ("ANX-REMOTE/2 {\"service\": \"terminal\"}\n", 5001),
+            ("ANX-REMOTE/2 no json {\n", 5001),
+            ("GET / HTTP/1.1\r\nservice: desktop\r\n\r\n", 5001),
+        ];
+        foreach (var (line, port) in cases)
+        {
+            var bytes = Encoding.UTF8.GetBytes(line);
+            foreach (var cut in (int[])[12, 20, bytes.Length])
+            {
+                using var rest = new MemoryStream(bytes, cut, bytes.Length - cut);
+                var picked = await targets.PickAsync(rest, bytes.AsMemory(0, cut), ct).ConfigureAwait(false);
+                var left = new byte[bytes.Length];
+                var more = await rest.ReadAsync(left, ct).ConfigureAwait(false);
+                byte[] all = [.. picked.Head.Span, .. left.AsSpan(0, more)];
+                if (picked.Port != port || !all.AsSpan().SequenceEqual(bytes)) return $"stream cut at {cut} -> {picked.Port}: {line.TrimEnd()}";
+            }
+        }
+        var sessions = new MediaSessions();
+        byte[] first = new byte[20], second = new byte[20];
+        first[0] = 0xA1; first[9] = 1;
+        second[0] = 0xA1; second[9] = 2;
+        sessions.Sent(first, new IPEndPoint(IPAddress.Loopback, 6001));
+        sessions.Sent(second, new IPEndPoint(IPAddress.Loopback, 6002));
+        var other = new byte[20];
+        if (!Equals(sessions.OwnerOf(first), new IPEndPoint(IPAddress.Loopback, 6001).Serialize())) return "media went astray";
+        if (sessions.OwnerOf(other) is not null) return "a packet of no session has an owner";
+        sessions.Sent(first, new IPEndPoint(IPAddress.Loopback, 6003));
+        return Equals(sessions.OwnerOf(first), new IPEndPoint(IPAddress.Loopback, 6003).Serialize())
+            && Equals(sessions.OwnerOf(second), new IPEndPoint(IPAddress.Loopback, 6002).Serialize()) ? null : "media did not follow its process";
     }
 
     /// <summary>Packets of all sizes, QUIC's and media, one in ten lost: every one must come out once, unchanged

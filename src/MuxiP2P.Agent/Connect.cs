@@ -126,7 +126,7 @@ internal static class Connect
     /// Everything one device needs in one process (<c>muxi-p2p-agent connect-daemon</c>): the tunnels
     /// it opens to other devices, however many, and the serving half other devices reach it through.
     ///
-    /// Speaks NDJSON commands on stdin (<c>open</c>, <c>close</c>, <c>serve</c>, <c>unserve</c>,
+    /// Speaks NDJSON commands on stdin (<c>open</c>, <c>close</c>, <c>serve</c>, <c>targets</c>, <c>unserve</c>,
     /// <c>stats</c>) and NDJSON events on stdout (<c>daemon-ready</c>, <c>progress</c>, <c>ready</c>,
     /// <c>error</c>, <c>lost</c>; <c>serving</c>, <c>serve-log</c>, <c>serve-ended</c>; <c>stats</c>).
     /// Exits cleanly when stdin closes.
@@ -179,10 +179,14 @@ internal static class Connect
         private CancellationTokenSource? _stop;
         private Task _task = Task.CompletedTask;
 
+        /// <summary>Of what is being served now: a <c>targets</c> command changes it in place.</summary>
+        public LocalTargets? Targets { get; private set; }
+
         public void Stop()
         {
             _stop?.Cancel();
             _stop = null;
+            Targets = null;
         }
 
         public void Start(string id, Program.ServeOptions options, CancellationToken daemonCt)
@@ -190,6 +194,7 @@ internal static class Connect
             Stop();
             var previous = _task;  // it holds the port until it has ended
             var stop = _stop = CancellationTokenSource.CreateLinkedTokenSource(daemonCt);
+            Targets = options.Targets;
             _task = Task.Run(async () =>
             {
                 await previous.ConfigureAwait(false);
@@ -215,12 +220,27 @@ internal static class Connect
             return null;
         return new Program.ServeOptions(
             root.TryGetProperty("port", out var p) && p.TryGetInt32(out var port) ? port : 0,
-            target.Address.ToString(), target.Port,
-            IPEndPoint.TryParse(Text("udp_target") ?? "", out var udp) && udp.Port != 0 ? udp : null,
+            Apply(new LocalTargets(target.Address.ToString(), target.Port), root),
             token, controlPlane, Text("server_id") ?? "default", Text("reflector") ?? "")
         {
             Listen = IPAddress.TryParse(Text("listen") ?? "", out var listen) ? listen : null,
         };
+    }
+
+    /// <summary><c>"udp_targets": ["127.0.0.1:1", ...], "services": {"desktop": "127.0.0.1:2", ...}</c> of a command.</summary>
+    private static LocalTargets Apply(LocalTargets targets, JsonElement root)
+    {
+        static IPEndPoint? EndPoint(JsonElement value) =>
+            value.ValueKind == JsonValueKind.String && IPEndPoint.TryParse(value.GetString()!, out var parsed) && parsed.Port != 0 ? parsed : null;
+        var media = root.TryGetProperty("udp_targets", out var list) && list.ValueKind == JsonValueKind.Array
+            ? list.EnumerateArray().Select(EndPoint).OfType<IPEndPoint>() : [];
+        var services = root.TryGetProperty("services", out var map) && map.ValueKind == JsonValueKind.Object
+            ? from entry in map.EnumerateObject()
+              let target = EndPoint(entry.Value)
+              where target is not null
+              select KeyValuePair.Create(entry.Name, target)
+            : [];
+        return targets.With(media, services);
     }
 
     private sealed class ManagedLink(IMuxiTunnel tunnel, TcpListener listener, UdpClient? udp, CancellationTokenSource cts) : IDisposable
@@ -256,6 +276,11 @@ internal static class Connect
             {
                 if (ServeOptionsFrom(root) is { } options) serving.Start(id ?? "", options, daemonCt);
                 else Emit("serve-ended", ("id", id), ("error", "serve needs target, token and control_plane"));
+                return;
+            }
+            if (cmd == "targets")
+            {
+                if (serving.Targets is { } targets) Apply(targets, root);
                 return;
             }
             target = root.TryGetProperty("target", out var t) ? t.GetString() : null;
@@ -540,12 +565,15 @@ internal static class Connect
 
     private static async Task RunUdpBridgeAsync(UdpClient udp, IDatagramTunnel tunnel, CancellationToken ct)
     {
-        IPEndPoint? localPeer = null;
+        // Several local processes may use this bridge at once: what comes back goes to the one its session is of,
+        // anything that names no session to the last one that sent.
+        var sessions = new MediaSessions();
+        SocketAddress? last = null;
+        var lastPort = 0;
         var recvTask = tunnel.RunDatagramReceiveLoopAsync(async payload =>
         {
-            var dest = Volatile.Read(ref localPeer);
-            if (dest is null) return;
-            try { await udp.SendAsync(payload, dest, ct).ConfigureAwait(false); }
+            if ((sessions.OwnerOf(payload.Span) ?? Volatile.Read(ref last)) is not { } to) return;
+            try { await udp.Client.SendToAsync(payload, SocketFlags.None, to, ct).ConfigureAwait(false); }
             catch (Exception error) when (error is SocketException or ObjectDisposedException or OperationCanceledException) { }
         }, ct);
 
@@ -554,7 +582,12 @@ internal static class Connect
             while (!ct.IsCancellationRequested)
             {
                 var packet = await udp.ReceiveAsync(ct).ConfigureAwait(false);
-                Volatile.Write(ref localPeer, packet.RemoteEndPoint);
+                sessions.Sent(packet.Buffer, packet.RemoteEndPoint);
+                if (packet.RemoteEndPoint.Port != lastPort)
+                {
+                    lastPort = packet.RemoteEndPoint.Port;
+                    Volatile.Write(ref last, packet.RemoteEndPoint.Serialize());
+                }
                 await tunnel.SendDatagramAsync(packet.Buffer, ct).ConfigureAwait(false);
             }
         }

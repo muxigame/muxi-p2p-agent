@@ -88,9 +88,7 @@ internal sealed class PunchService
     private readonly byte[] _controlSecret;
     private readonly string _masterToken;
     private readonly string _reflectorHost;
-    private readonly string _targetHost;
-    private readonly int _targetPort;
-    private readonly IPEndPoint? _udpTarget;
+    private readonly LocalTargets _targets;
 
     private Socket? _socket;
     private volatile string[] _candidates = [];
@@ -114,7 +112,7 @@ internal sealed class PunchService
     private IPEndPoint? _reflector;
 
     public PunchService(string baseUrl, string serverId, string token, string reflectorHost,
-        string targetHost, int targetPort, IPEndPoint? udpTarget = null)
+        LocalTargets targets)
     {
         _baseUrl = baseUrl.TrimEnd('/');
         _serverId = serverId;
@@ -122,9 +120,7 @@ internal sealed class PunchService
         _masterToken = token;
         _tcpPort = ReserveTcpPort();
         _reflectorHost = reflectorHost;
-        _targetHost = targetHost;
-        _targetPort = targetPort;
-        _udpTarget = udpTarget;
+        _targets = targets;
     }
 
     /// <summary>
@@ -786,24 +782,25 @@ internal sealed class PunchService
                         ? mtu.Max == mtu.Min ? $"包长锁定 {mtu.Max}" : $"包长 {mtu.Min}~{mtu.Max}（没锁住）"
                         : "包长上限读不到"));
 
-        using var udpBridge = _udpTarget is not null ? new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)) : null;
+        using var udpBridge = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
         using var dgCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        if (udpBridge is not null)
+        DatagramWire.PrepareBridge(udpBridge.Client);
+        var sessions = new MediaSessions();
+        // everything from one port: whoever sends the video knows by it which peer the hole's state is about
+        void ToLocal(ReadOnlySpan<byte> packet)
         {
-            DatagramWire.PrepareBridge(udpBridge.Client);
-            if (hole is not null)
-            {
-                var target = _udpTarget!.Serialize();
-                // both from one port: the sender of the video knows which peer the state is about
-                PacketSink toTarget = packet =>
-                {
-                    try { udpBridge.Client.SendTo(packet, SocketFlags.None, target); }
-                    catch (Exception error) when (error is SocketException or ObjectDisposedException) { }
-                };
-                (hole.OnMedia, hole.OnState) = (toTarget, toTarget);
-            }
-            _ = SendUdpRepliesAsync(udpBridge, connection, hole, dgCts.Token);
+            var owner = sessions.OwnerOf(packet);
+            if (owner is not null) Send(packet, owner);
+            else foreach (var target in _targets.Media) Send(packet, target);
         }
+        void Send(ReadOnlySpan<byte> packet, SocketAddress to)
+        {
+            try { udpBridge.Client.SendTo(packet, SocketFlags.None, to); }
+            catch (Exception error) when (error is SocketException or ObjectDisposedException) { }
+        }
+        PacketSink toLocal = ToLocal;
+        if (hole is not null) (hole.OnMedia, hole.OnState) = (toLocal, toLocal);
+        _ = SendUdpRepliesAsync(udpBridge, connection, hole, sessions, dgCts.Token);
 
         try
         {
@@ -811,7 +808,7 @@ internal sealed class PunchService
             {
                 var stream = await connection.AcceptInboundStreamAsync(ct).ConfigureAwait(false);
                 if (stream.Type == QuicStreamType.Unidirectional)
-                    _ = ForwardDatagramAsync(stream, udpBridge, ct);
+                    _ = ForwardDatagramAsync(stream, toLocal, ct);
                 else
                     _ = ForwardAsync(stream, ct);
             }
@@ -828,18 +825,15 @@ internal sealed class PunchService
         => await ForwardStreamAsync(stream, ct).ConfigureAwait(false);
 
     /// <summary>Unidirectional QUIC stream -> local UDP datagram target (non-HoL media lane).</summary>
-    private async Task ForwardDatagramAsync(QuicStream stream, UdpClient? udpBridge, CancellationToken ct)
+    private static async Task ForwardDatagramAsync(QuicStream stream, PacketSink toLocal, CancellationToken ct)
     {
         await using (stream.ConfigureAwait(false))
         {
-            if (udpBridge is null || _udpTarget is null) return;
             try
             {
-                var payload = await DatagramWire.ReadAsync(stream, ct).ConfigureAwait(false);
-                if (payload is not null)
-                    await udpBridge.SendAsync(payload, _udpTarget, ct).ConfigureAwait(false);
+                if (await DatagramWire.ReadAsync(stream, ct).ConfigureAwait(false) is { } payload) toLocal(payload);
             }
-            catch (Exception error) when (error is QuicException or IOException or SocketException
+            catch (Exception error) when (error is QuicException or IOException
                                               or ObjectDisposedException or OperationCanceledException)
             {
             }
@@ -847,7 +841,7 @@ internal sealed class PunchService
     }
 
     private static async Task SendUdpRepliesAsync(
-        UdpClient udpBridge, QuicConnection connection, SharedHole? hole, CancellationToken ct)
+        UdpClient udpBridge, QuicConnection connection, SharedHole? hole, MediaSessions sessions, CancellationToken ct)
     {
         using var budget = new SemaphoreSlim(64, 64);
         try
@@ -856,6 +850,7 @@ internal sealed class PunchService
             {
                 var packet = await udpBridge.ReceiveAsync(ct).ConfigureAwait(false);
                 if (packet.Buffer.Length == 0 || packet.Buffer.Length > DatagramWire.MaxDatagramBytes) continue;
+                sessions.Sent(packet.Buffer, packet.RemoteEndPoint);
                 if (hole is not null)
                 {
                     hole.SendMedia(packet.Buffer);
@@ -918,11 +913,13 @@ internal sealed class PunchService
             }
 
             using var game = new TcpClient();
+            ReadOnlyMemory<byte> opening;
             try
             {
+                (opening, var host, var port) = await _targets.PickAsync(stream, scratch.AsMemory(0, headLength), ct).ConfigureAwait(false);
                 using var dial = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 dial.CancelAfter(TimeSpan.FromSeconds(10));
-                await game.ConnectAsync(_targetHost, _targetPort, dial.Token).ConfigureAwait(false);
+                await game.ConnectAsync(host, port, dial.Token).ConfigureAwait(false);
             }
             catch (Exception error)
             {
@@ -932,7 +929,7 @@ internal sealed class PunchService
             game.NoDelay = true;
             var gameStream = game.GetStream();
             // 探测开场时读走的那几个字节是玩家的握手包，必须先补给 Minecraft
-            await gameStream.WriteAsync(scratch.AsMemory(0, headLength), ct).ConfigureAwait(false);
+            await gameStream.WriteAsync(opening, ct).ConfigureAwait(false);
             // 带收尾的对拷：玩家那头断开要把 FIN 传给 Minecraft，否则它要等 30 秒读超时
             // 才放人，这期间玩家在服务器上还算"在线"。见 StreamBridge。
             await StreamBridge.RunAsync(stream, gameStream, StreamBridge.DefaultLinger, ct)

@@ -48,7 +48,7 @@ internal static class Program
         using var lifetime = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; lifetime.Cancel(); };
         await ServeAsync(new ServeOptions(
-            listenPort, targetHost, targetPort, udpTarget, token,
+            listenPort, new LocalTargets(targetHost, targetPort).With(udpTarget is null ? [] : [udpTarget], []), token,
             Value(args, "--control-plane") ?? Environment.GetEnvironmentVariable("MUXI_CONTROL_PLANE"),
             Value(args, "--server-id") ?? "default",
             Value(args, "--reflector") ?? Environment.GetEnvironmentVariable("MUXI_REFLECTOR") ?? ""),
@@ -59,7 +59,7 @@ internal static class Program
 
     /// <summary>What the serving half needs; from the command line, or a <c>serve</c> command (Connect.cs).</summary>
     internal sealed record ServeOptions(
-        int Port, string TargetHost, int TargetPort, IPEndPoint? UdpTarget, string Token,
+        int Port, LocalTargets Targets, string Token,
         string? ControlPlane, string ServerId, string Reflector)
     {
         /// <summary>null: every address, IPv6 and IPv4 (what a device needs to be reachable).</summary>
@@ -82,7 +82,7 @@ internal static class Program
     /// </summary>
     internal static async Task ServeAsync(ServeOptions options, Action<int>? ready, CancellationToken stop)
     {
-        var (listenPort, targetHost, targetPort, udpTarget, token, controlPlane, serverId, reflector) = options;
+        var (listenPort, targets, token, controlPlane, serverId, reflector) = options;
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop);
         var sessions = new SessionTable();
         var listener = Listener(options.Listen, listenPort);
@@ -100,7 +100,7 @@ internal static class Program
         listenPort = ((IPEndPoint)listener.LocalEndpoint).Port;
 
         Log($"隧道服务端已监听 {listener.LocalEndpoint}" + (options.Listen is null ? "（双栈）" : ""));
-        Log($"本地目标 {targetHost}:{targetPort}");
+        Log($"本地目标 {targets.Host}:{targets.Port}");
         Log($"心跳 {TunnelProtocol.HeartbeatInterval.TotalSeconds:0}s，判死 {TunnelProtocol.HeartbeatTimeout.TotalSeconds:0}s");
 
         ready?.Invoke(listenPort);
@@ -113,9 +113,8 @@ internal static class Program
 
             // 打洞服务先起来：它探到的出口候选要随 register 一起上报，客户端才知道
             // 该往哪打。探不到就退化成只有隧道和中转，不影响玩家进服。
-            var punch = new PunchService(controlPlane, serverId, token, reflector,
-                targetHost, targetPort, udpTarget);
-            var control = new ControlPlane(controlPlane, serverId, token, listenPort, targetPort,
+            var punch = new PunchService(controlPlane, serverId, token, reflector, targets);
+            var control = new ControlPlane(controlPlane, serverId, token, listenPort, targets.Port,
                 () => punch.Candidates);
             // 接线要在开跑之前：探测只花几秒，晚接一步就可能漏掉第一次通知，
             // 那之后要白等整整一个上报周期。
@@ -168,7 +167,7 @@ internal static class Program
             while (!lifetime.IsCancellationRequested)
             {
                 var client = await listener.AcceptTcpClientAsync(lifetime.Token).ConfigureAwait(false);
-                _ = HandleAsync(client, token, sessions, targetHost, targetPort, lifetime.Token);
+                _ = HandleAsync(client, token, sessions, targets, lifetime.Token);
             }
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
@@ -180,8 +179,7 @@ internal static class Program
     }
 
     private static async Task HandleAsync(
-        TcpClient client, string masterToken, SessionTable sessions,
-        string targetHost, int targetPort, CancellationToken ct)
+        TcpClient client, string masterToken, SessionTable sessions, LocalTargets targets, CancellationToken ct)
     {
         var remote = client.Client.RemoteEndPoint?.ToString() ?? "?";
         try
@@ -205,8 +203,7 @@ internal static class Program
                     await ControlAsync(client, stream, masterToken, sessions, remote, ct).ConfigureAwait(false);
                     return;
                 case TunnelProtocol.Frame.OpenStream:
-                    await StreamAsync(client, stream, sessions, payload, targetHost, targetPort,
-                        remote, ct).ConfigureAwait(false);
+                    await StreamAsync(client, stream, sessions, payload, targets, remote, ct).ConfigureAwait(false);
                     return;
                 default:
                     Log($"{remote} 开场帧非法 {frame}，断开");
@@ -284,7 +281,7 @@ internal static class Program
     /// <summary>数据连接：校验会话号，接通本机 Minecraft，然后纯字节对拷。</summary>
     private static async Task StreamAsync(
         TcpClient client, NetworkStream stream, SessionTable sessions, byte[] payload,
-        string targetHost, int targetPort, string remote, CancellationToken ct)
+        LocalTargets targets, string remote, CancellationToken ct)
     {
         using (client)
         {
@@ -339,24 +336,25 @@ internal static class Program
             }
 
             using var game = new TcpClient();
+            ReadOnlyMemory<byte> opening;
             try
             {
+                (opening, var host, var port) = await targets.PickAsync(stream, scratch.AsMemory(0, headLength), ct).ConfigureAwait(false);
                 using var dial = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 dial.CancelAfter(LocalDialTimeout);
-                await game.ConnectAsync(targetHost, targetPort, dial.Token).ConfigureAwait(false);
+                await game.ConnectAsync(host, port, dial.Token).ConfigureAwait(false);
             }
             catch (Exception error)
             {
                 // 这时候 StreamReady 已经发出去了，再塞一个 Reject 只会混进玩家的
                 // 字节流里被当成 Minecraft 报文。直接关掉，客户端读到 EOF 自会换线。
-                Log($"{remote} 接本机 {targetHost}:{targetPort} 失败：{error.Message}");
+                Log($"{remote} 接本机失败：{error.Message}");
                 return;
             }
 
             game.NoDelay = true;
             // 探测开场读走的字节是玩家的握手包，先补给 Minecraft
-            await game.GetStream().WriteAsync(scratch.AsMemory(0, headLength), ct)
-                .ConfigureAwait(false);
+            await game.GetStream().WriteAsync(opening, ct).ConfigureAwait(false);
 
             // 带收尾的对拷，理由见 StreamBridge。
             await StreamBridge.RunAsync(stream, game.GetStream(), StreamBridge.DefaultLinger, ct)
