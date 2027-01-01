@@ -248,6 +248,28 @@ internal static class Connect
         public IMuxiTunnel Tunnel { get; } = tunnel;
         public CancellationTokenSource Cts { get; } = cts;
         private int _disposed;
+        private int _streams;
+        private bool _retired;
+
+        public void StreamOpened() { lock (Cts) _streams++; }
+
+        public void StreamClosed()
+        {
+            lock (Cts) if (--_streams > 0 || !_retired) return;
+            Dispose();
+        }
+
+        /// <summary>A better tunnel to the same device took over: this one ends with its last stream.</summary>
+        public void Retire()
+        {
+            try { listener.Stop(); } catch { }
+            lock (Cts)
+            {
+                _retired = true;
+                if (_streams > 0) return;
+            }
+            Dispose();
+        }
 
         public void Dispose()
         {
@@ -264,7 +286,7 @@ internal static class Connect
         string line, ConcurrentDictionary<string, ManagedLink> links, Serving serving, CancellationToken daemonCt)
     {
         string? cmd = null, id = null, target = null, controlPlane = null, reflector = null;
-        var noPunch = false;
+        bool noPunch = false, udpOnly = false;
         var headers = new List<KeyValuePair<string, string>>();
         try
         {
@@ -287,6 +309,7 @@ internal static class Connect
             controlPlane = root.TryGetProperty("control_plane", out var cp) ? cp.GetString() : null;
             reflector = root.TryGetProperty("reflector", out var rf) ? rf.GetString() : "";
             noPunch = root.TryGetProperty("no_punch", out var np) && np.ValueKind == JsonValueKind.True;
+            udpOnly = root.TryGetProperty("udp_only", out var uo) && uo.ValueKind == JsonValueKind.True;
             if (root.TryGetProperty("headers", out var hdrs) && hdrs.ValueKind == JsonValueKind.Object)
             {
                 foreach (var prop in hdrs.EnumerateObject())
@@ -328,17 +351,17 @@ internal static class Connect
         if (headers.Count > 0)
             ControlPlaneClient.SetHeaders(headers);
 
-        _ = OpenManagedAsync(id ?? "", target, controlPlane, reflector ?? "", noPunch, links, daemonCt);
+        _ = OpenManagedAsync(id ?? "", target, controlPlane, reflector ?? "", noPunch, udpOnly, links, daemonCt);
     }
 
     private static async Task OpenManagedAsync(
-        string id, string target, string controlPlane, string reflector, bool noPunch,
+        string id, string target, string controlPlane, string reflector, bool noPunch, bool udpOnly,
         ConcurrentDictionary<string, ManagedLink> links, CancellationToken daemonCt)
     {
         IMuxiTunnel? tunnel;
         try
         {
-            tunnel = await EstablishAsync(controlPlane, target, reflector, noPunch, daemonCt, targetTag: target)
+            tunnel = await EstablishAsync(controlPlane, target, reflector, noPunch, daemonCt, targetTag: target, udpOnly: udpOnly)
                 .ConfigureAwait(false);
         }
         catch (Exception error) when (error is not OperationCanceledException)
@@ -370,14 +393,14 @@ internal static class Connect
         }
 
         var managed = new ManagedLink(tunnel, listener, udpBridge, linkCts);
-        if (links.TryGetValue(target, out var previous))
-            previous.Dispose();
+        links.TryGetValue(target, out var previous);
         links[target] = managed;
 
         if (udpPort is { } up)
             Emit("ready", ("id", id), ("target", target), ("port", port), ("udp_port", up), ("udp_raw", udpRaw), ("route", tunnel.Describe), ("local", tunnel.Ends.Local), ("peer", tunnel.Ends.Peer));
         else
-            Emit("ready", ("id", id), ("target", target), ("port", port), ("route", tunnel.Describe), ("local", tunnel.Ends.Local), ("peer", tunnel.Ends.Peer));
+            Emit("ready", ("id", id), ("target", target), ("port", port), ("route", tunnel.Describe), ("tcp", tunnel is MuxTunnel), ("local", tunnel.Ends.Local), ("peer", tunnel.Ends.Peer));
+        previous?.Retire();
 
         var watch = Task.Run(async () =>
         {
@@ -393,13 +416,16 @@ internal static class Connect
                 if (done == watch) break;
                 var client = await accept.ConfigureAwait(false);
                 client.NoDelay = true;
-                _ = PipeAsync(client, tunnel, linkCts.Token);
+                managed.StreamOpened();
+                _ = PipeAsync(client, tunnel, linkCts.Token).ContinueWith(_ => managed.StreamClosed(), TaskScheduler.Default);
             }
         }
         catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
         catch (SocketException) { }
 
+        // replaced: its streams go on without the listener
+        if (links.TryGetValue(target, out var now) && !ReferenceEquals(now, managed) && tunnel.IsAlive) return;
         var lost = !tunnel.IsAlive && !linkCts.IsCancellationRequested && !daemonCt.IsCancellationRequested;
         if (links.TryGetValue(target, out var current) && ReferenceEquals(current, managed))
             links.TryRemove(target, out _);
@@ -429,7 +455,7 @@ internal static class Connect
 
     private static async Task<IMuxiTunnel?> EstablishAsync(
         string controlPlane, string serverId, string reflector, bool directOnly, CancellationToken ct,
-        string? targetTag = null)
+        string? targetTag = null, bool udpOnly = false)
     {
         void Progress(string text)
         {
@@ -473,7 +499,7 @@ internal static class Connect
         // 2. Hole punching through the reflectors and the control plane's rendezvous.
         if (string.IsNullOrWhiteSpace(reflector)) throw new InvalidOperationException("no direct route and no --reflector to punch with");
         var progress = new Progress<string>(Progress);
-        return await P2PTunnel.EstablishAsync(controlPlane, serverId, token, reflector, progress, ct).ConfigureAwait(false);
+        return await P2PTunnel.EstablishAsync(controlPlane, serverId, token, reflector, progress, ct, udpOnly: udpOnly).ConfigureAwait(false);
     }
 
     private static async Task<TunnelClient?> TryDirectAsync(RouteCandidate candidate, int tunnelPort, string token, CancellationToken ct)

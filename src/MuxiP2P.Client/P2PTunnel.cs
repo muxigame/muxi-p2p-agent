@@ -164,6 +164,9 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
     /// 并行不多花一次往返；顺序尝试的话，UDP 被运营商限速的玩家要白等一整轮才
     /// 轮到 TCP。两条路各有各的死法——UDP 可能被限速，TCP 可能被 NAT 的顺序
     /// 分配打偏——事先谁也说不准，同时开打最省时间。
+    ///
+    /// TCP 先通也要等 UDP 打完：丢包的长途线路上 TCP 会把速度降到零点几 Mbps，数据越积越多，
+    /// 延迟涨到几秒；UDP 的洞带纠错，没有这个问题。UDP 失败了才用 TCP。
     /// </summary>
     /// <param name="validate">
     /// 对打通的隧道做验收。抛异常表示这条不合格，会被收掉并换下一条。
@@ -176,7 +179,7 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
     public static async Task<IMuxiTunnel> EstablishAsync(
         string controlPlaneBaseUrl, string serverId, string token, string reflectorHost,
         IProgress<string>? progress, CancellationToken ct,
-        Func<IMuxiTunnel, CancellationToken, Task>? validate = null)
+        Func<IMuxiTunnel, CancellationToken, Task>? validate = null, bool udpOnly = false)
     {
         Log.Info(QuicTunnel.DescribeSupport());
         var quicOk = QuicTunnel.IsSupported;
@@ -185,8 +188,9 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
         // 其中好几步是我们自己写死的等待——不分段量，就不知道该优化哪一步。
         var timing = new PhaseTimer();
         var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-        var tcpEnabled = P2PTags.TcpPunchEnabled;
+        var tcpEnabled = P2PTags.TcpPunchEnabled && !udpOnly;
         var tcpPort = tcpEnabled ? ReserveTcpPort() : 0;
+        IMuxiTunnel? reserve = null;
         try
         {
             udp.Bind(Egress.V4EndPoint(0));
@@ -301,13 +305,20 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
                     failures.Add(error.Message);
                 }
                 if (candidate is null) continue;
-                if (validate is null) { won = candidate; break; }
 
                 try
                 {
-                    await validate(candidate, ct).ConfigureAwait(false);
-                    timing.Mark("验收");
-                    won = candidate;
+                    if (validate is not null)
+                    {
+                        await validate(candidate, ct).ConfigureAwait(false);
+                        timing.Mark("验收");
+                    }
+                    if (candidate is MuxTunnel && pending.Count > 0)
+                    {
+                        timing.Mark("TCP 先通");
+                        reserve = candidate;
+                    }
+                    else won = candidate;
                 }
                 // 验收途中我们自己要退出（代理关了、游戏退了）：这条隧道没人要了，收掉再走，
                 // 否则它的 QUIC 连接带着 5 秒一次的保活一直挂到启动器退出。
@@ -344,6 +355,9 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
                     TaskScheduler.Default);
 
             timing.Mark("等另一条腿");
+            if (won is null && reserve is { IsAlive: true }) won = reserve;
+            else if (reserve is not null) DisposeInBackground(reserve);
+            reserve = null;
             if (won is null)
             {
                 Log.Info(timing.Describe("打洞时间线 timeline(fail)："));
@@ -356,6 +370,7 @@ public sealed class P2PTunnel : IMuxiTunnel, IDatagramTunnel
         catch
         {
             try { udp.Close(); } catch { }
+            if (reserve is not null) DisposeInBackground(reserve);
             throw;
         }
     }
